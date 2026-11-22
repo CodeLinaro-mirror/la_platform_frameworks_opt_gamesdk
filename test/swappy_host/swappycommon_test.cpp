@@ -1638,7 +1638,8 @@ TEST_F(SwappyCommonHostTest, TighteningMaxAutoSwapDurationMidRunReclampsInterval
     harness.swappy().setANativeWindow(&window);
 
     harness.runFrames(200, 4ms, 39ms);
-    ASSERT_EQ(harness.displayPeriod(), 40'000'000ns);
+    ASSERT_EQ(harness.displayPeriod(), 20'000'000ns);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), 40'000'000ns);
 
     harness.swappy().setMaxAutoSwapDuration(std::chrono::nanoseconds(SWAPPY_SWAP_60FPS));
     harness.runFrame(2ms, 2ms);
@@ -1746,10 +1747,11 @@ TEST_F(SwappyCommonHostTest, Discrete60And120HzPanelKeepsDownshiftWithoutOscilla
     harness.swappy().setANativeWindow(&window);
 
     // 38ms GPU frames (39ms pipelined hint) step 60Hz to interval 3 (50ms) and
-    // vote ~25.6Hz, prompting the 60/120Hz panel to switch to 120Hz where
-    // 5 * 8.33ms = 41.67ms fits closely. The 60 -> 120Hz timing callback arrives
-    // 2 VSYNCs after durations.clear() and must preserve the downshift rather
-    // than resetting to interval 2 (60 FPS) and oscillating.
+    // vote 120Hz from the {60Hz, 120Hz} period map, prompting the panel to
+    // switch to 120Hz where 5 * 8.33ms = 41.67ms fits closely. The 60 -> 120Hz
+    // timing callback arrives 2 VSYNCs after durations.clear() and must
+    // preserve the downshift rather than resetting to interval 2 (60 FPS) and
+    // oscillating.
     harness.runFrames(220, 4ms, 38ms);
     ASSERT_EQ(harness.displayPeriod(), k120HzPeriod);
     ASSERT_EQ(harness.swappy().getSwapDuration(), 5 * k120HzPeriod);
@@ -1776,6 +1778,46 @@ TEST_F(SwappyCommonHostTest, TeDivisorArrPanelKeeps60HzWhenOnTimeFramesApproachV
     EXPECT_EQ(harness.displayPeriod(), k60HzPeriod);
     EXPECT_EQ(harness.swappy().getRefreshPeriod(), k60HzPeriod);
     EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+}
+
+TEST_F(SwappyCommonHostTest, SubTwentyFpsStallOnLowHzCapablePanelKeepsDisplayAtFortyHzHarmonic) {
+    SimulatedSwappyHarness harness(makeSettings(k120HzPeriod, 36), Clock::time_point{1s},
+                                   DisplayPanelModel::continuousArr(10, 120, 2));
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    ANativeWindow window{207};
+    harness.swappy().setANativeWindow(&window);
+
+    harness.runFrames(200, 15ms, 60ms);
+
+    const auto snapshot = snapshotPlatformState(*harness.platformState());
+    ASSERT_FALSE(snapshot.frameRateVotes.empty());
+    EXPECT_GE(std::min_element(snapshot.frameRateVotes.begin(), snapshot.frameRateVotes.end())
+                      ->second,
+              30.0f);
+    EXPECT_FLOAT_EQ(snapshot.frameRateVotes.back().second, 40.0f);
+    EXPECT_EQ(harness.displayPeriod(), 25'000'000ns);
+    EXPECT_EQ(harness.swappy().getRefreshPeriod(), 25'000'000ns);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), 50'000'000ns);
+}
+
+TEST_F(SwappyCommonHostTest, Discrete60And120HzPanelSelects120HzHarmonicForTwentyNineFpsLoad) {
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s},
+                                   DisplayPanelModel::discrete60And120Hz(2));
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    ANativeWindow window{208};
+    harness.swappy().setANativeWindow(&window);
+
+    // 33.4ms GPU + 1ms FRAME_MARGIN = 34.4ms (~29.1 FPS): consulting the discrete
+    // {60Hz, 120Hz} period map selects 120Hz (5 * 8,333,333ns = 41,666,665ns, 24 FPS)
+    // instead of voting a blind 58.14 Hz 2x harmonic that resolves to 60Hz (20 FPS).
+    harness.runFrames(200, 4ms, 33400us);
+
+    const auto snapshot = snapshotPlatformState(*harness.platformState());
+    ASSERT_FALSE(snapshot.frameRateVotes.empty());
+    EXPECT_FLOAT_EQ(snapshot.frameRateVotes.back().second, 120.0f);
+    EXPECT_EQ(harness.displayPeriod(), k120HzPeriod);
+    EXPECT_EQ(harness.swappy().getRefreshPeriod(), k120HzPeriod);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), 41'666'665ns);
 }
 
 } // namespace

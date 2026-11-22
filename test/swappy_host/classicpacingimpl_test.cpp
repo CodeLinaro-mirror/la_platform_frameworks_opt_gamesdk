@@ -244,7 +244,7 @@ TEST(ClassicPacingImplTest, UpdateSwapIntervalClampsRefreshRateVoteToAutoSwapThr
     EXPECT_TRUE(downshiftResult.configChanged);
     EXPECT_EQ(downshiftResult.autoSwapInterval, 6);
     ASSERT_TRUE(downshiftResult.vote.frameRateHz.has_value());
-    EXPECT_NEAR(*downshiftResult.vote.frameRateHz, 20.0f, 0.05f);
+    EXPECT_NEAR(*downshiftResult.vote.frameRateHz, 40.0f, 0.05f);
 }
 
 TEST(ClassicPacingImplTest, UnpacedAutoSwapThresholdVotesRequestedFloorInsteadOfStallDuration) {

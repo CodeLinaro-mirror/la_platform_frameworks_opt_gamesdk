@@ -47,7 +47,8 @@ public:
             const VotableRefreshPeriods& votableRefreshPeriods = {}) override {
         if (votableRefreshPeriods.usesSetFrameRate) {
             const auto votedHz =
-                    mDisplayRateController.voteFrameRateHz(targetPeriod, minSwapDuration);
+                    mDisplayRateController.voteFrameRateHz(targetPeriod, minSwapDuration,
+                                                           votableRefreshPeriods.periods);
             const int64_t traceHz = (mDisplayRateController.lastVotedMillihertz() + 500) / 1000;
             return RefreshRateVote{
                     .frameRateHz = votedHz,
