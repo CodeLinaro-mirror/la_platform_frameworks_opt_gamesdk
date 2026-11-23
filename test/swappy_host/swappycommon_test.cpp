@@ -1761,4 +1761,21 @@ TEST_F(SwappyCommonHostTest, Discrete60And120HzPanelKeepsDownshiftWithoutOscilla
     }
 }
 
+TEST_F(SwappyCommonHostTest, TeDivisorArrPanelKeeps60HzWhenOnTimeFramesApproachVsyncBudget) {
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s},
+                                   DisplayPanelModel::teDivisor240Hz(2));
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    ANativeWindow window{206};
+    harness.swappy().setANativeWindow(&window);
+
+    // 16.2ms GPU work completes inside the 16.67ms 60Hz budget with 0% misses,
+    // even though adding the 1ms FRAME_MARGIN produces 17.2ms (~58.1Hz). The
+    // TE-divisor ARR panel must remain at 60Hz rather than stepping to 48Hz.
+    harness.runFrames(200, 3ms, 16200us);
+
+    EXPECT_EQ(harness.displayPeriod(), k60HzPeriod);
+    EXPECT_EQ(harness.swappy().getRefreshPeriod(), k60HzPeriod);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+}
+
 } // namespace

@@ -149,9 +149,21 @@ public:
 
         const AutoSwapBounds bounds =
                 autoSwapBounds(refreshPeriod, swapDuration, autoSwapIntervalThreshold);
+        // Vote no slower than the paced period unless the ladder steps slower.
+        // The hint carries FRAME_MARGIN, so on-time frames within 1 ms of VSYNC
+        // read longer than the paced period. Late frames that miss no more than
+        // FRAME_DROP_THRESHOLD percent of deadlines are held too: a slower vote
+        // can drop clocks with the panel rate and lock pacing in there, so only
+        // the ladder's miss check moves the panel slower. A step slower keeps the
+        // measured hint, since the ladder already found that the frames miss.
+        const auto pacedPeriod = refreshPeriod * decision.next.autoSwapInterval;
+        const auto targetRefreshPeriod =
+                (decision.action == LadderAction::SwapSlower || pacedPeriod <= 0ns)
+                ? decision.preferredRefreshPeriodHint
+                : std::min(decision.preferredRefreshPeriodHint, pacedPeriod);
         const RefreshRateVote vote =
                 voteClampedRefreshPeriod(decision.next.autoSwapInterval, bounds,
-                                         decision.preferredRefreshPeriodHint, swapDuration,
+                                         targetRefreshPeriod, swapDuration,
                                          autoSwapIntervalThreshold, votableRefreshPeriods);
 
         if (decision.configChanged) {

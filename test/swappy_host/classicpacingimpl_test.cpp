@@ -706,3 +706,76 @@ TEST(ClassicPacingImplTest, AutoSwapThresholdChangePreservesFrameTimeAcrossImmed
     EXPECT_EQ(afterSwitch.autoSwapInterval, 5);
     EXPECT_FALSE(afterSwitch.vote.emitted());
 }
+
+TEST(ClassicPacingImplTest, SteadyStateFrameMarginDoesNotVoteDisplaySlowerThanActivePacedPeriod) {
+    ClassicPacingImplementation pacing;
+    ASSERT_TRUE(pacing.voteRefreshPeriod(k60Hz, k60Hz, kSetFrameRateVotable).emitted());
+
+    // 16.2ms + 1ms FRAME_MARGIN = 17.2ms (~58.14Hz), outside the 2% vote margin
+    // below 60Hz, yet 0% of frames missed: must not vote slower than k60Hz.
+    FrameDurations tightFitDurations;
+    feed(tightFitDurations, TimePoint{}, kFramesToFillWindow, k60Hz, 16200us);
+    ASSERT_TRUE(tightFitDurations.hasEnoughSamples());
+
+    const PacingResult tightFitResult =
+            pacing.updateSwapInterval(1, PipelineMode::On, tightFitDurations, k60Hz, k60Hz, 50ms,
+                                      true, kSetFrameRateVotable);
+    EXPECT_FALSE(tightFitResult.configChanged);
+    EXPECT_EQ(tightFitResult.autoSwapInterval, 1);
+    EXPECT_FALSE(tightFitResult.vote.emitted());
+
+    // When an ARR panel previously downshifted to 40Hz (interval 1 = 25ms) and
+    // pipelined frames recover to 12ms CPU / 12ms GPU (13ms < 25ms, while 25ms
+    // non-pipelined keeps pipelining on), LadderAction::None still votes back
+    // up to the 60Hz floor.
+    ASSERT_TRUE(pacing.voteRefreshPeriod(k40Hz, k60Hz, kSetFrameRateVotable).emitted());
+    FrameDurations recoveredDurations;
+    feed(recoveredDurations, TimePoint{}, kFramesToFillWindow, k40Hz, 12ms, 12ms);
+    ASSERT_TRUE(recoveredDurations.hasEnoughSamples());
+
+    const PacingResult recoveryResult =
+            pacing.updateSwapInterval(1, PipelineMode::On, recoveredDurations, k40Hz, k60Hz, 50ms,
+                                      true, kSetFrameRateVotable);
+    EXPECT_FALSE(recoveryResult.configChanged);
+    EXPECT_EQ(recoveryResult.autoSwapInterval, 1);
+    ASSERT_TRUE(recoveryResult.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*recoveryResult.vote.frameRateHz, 60.0f, 0.05f);
+}
+
+TEST(ClassicPacingImplTest, LateFramesWithinDropThresholdDoNotVoteSlowerThanPacedPeriod) {
+    // 17ms of CPU work (18ms hint, ~55.6Hz) at 60Hz misses 2% of deadlines,
+    // under FRAME_DROP_THRESHOLD, so the ladder holds interval 1. The vote stays
+    // at the paced 60Hz: only a step slower moves the panel down.
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    const TimePoint now = feed(durations, TimePoint{}, kFramesToFillWindow - 3, k60Hz, 17ms);
+    feed(durations, now, 3, k60Hz, 17ms, 0ns, /*miss=*/true);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+    ASSERT_EQ(durations.getMissedFramePercent(), 2);
+
+    const PacingResult result = pacing.updateSwapInterval(1, PipelineMode::On, durations, k60Hz,
+                                                          k60Hz, 50ms, false, kSetFrameRateVotable);
+    EXPECT_FALSE(result.configChanged);
+    EXPECT_EQ(result.autoSwapInterval, 1);
+    ASSERT_TRUE(result.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*result.vote.frameRateHz, 60.0f, 0.05f);
+}
+
+TEST(ClassicPacingImplTest, StepSlowerHeldAtCeilingStillVotesMeasuredFrameTime) {
+    // 16.2ms of work (17.2ms hint) misses 15% of 120Hz x 2 deadlines, so the
+    // ladder steps slower, but the 20ms threshold holds interval 2 (16.67ms).
+    // The step slower keeps the measured 58.1Hz vote rather than the paced 60Hz.
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    const TimePoint now =
+            feed(durations, TimePoint{}, kFramesToFillWindow - 20, 2 * k120Hz, 16'200us);
+    feed(durations, now, 20, 2 * k120Hz, 16'200us, 0ns, /*miss=*/true);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+
+    const PacingResult result = pacing.updateSwapInterval(2, PipelineMode::On, durations, k120Hz,
+                                                          k60Hz, 20ms, false, kSetFrameRateVotable);
+    EXPECT_FALSE(result.configChanged);
+    EXPECT_EQ(result.autoSwapInterval, 2);
+    ASSERT_TRUE(result.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*result.vote.frameRateHz, 1e9f / 17'200'000.f, 0.05f);
+}
