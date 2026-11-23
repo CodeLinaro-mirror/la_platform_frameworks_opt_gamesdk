@@ -72,7 +72,7 @@ public:
             std::chrono::nanoseconds minSwapDuration,
             const VotableRefreshPeriods& votableRefreshPeriods = {}) override {
         using namespace std::chrono_literals;
-        durations.clear();
+        forgetSamples(durations);
         std::chrono::nanoseconds resetTarget = minSwapDuration;
         if (resetTarget <= 0ns) {
             resetTarget = refreshPeriod;
@@ -155,7 +155,9 @@ public:
                                          autoSwapIntervalThreshold, votableRefreshPeriods);
 
         if (decision.configChanged) {
-            durations.clear();
+            restartSamples(durations, decision.preferredRefreshPeriodHint);
+        } else {
+            mLastClearedPipelineFrameTime = 0ns;
         }
 
         return PacingResult{
@@ -172,7 +174,7 @@ public:
             const VotableRefreshPeriods& votableRefreshPeriods = {}) override {
         using namespace std::chrono_literals;
         if (!change.autoSwapIntervalEnabled) {
-            durations.clear();
+            forgetSamples(durations);
             const int32_t autoSwapInterval =
                     calculateSwapInterval(change.swapDuration, change.newRefreshPeriod);
             return PacingResult{
@@ -185,13 +187,17 @@ public:
         }
 
         if (change.swapDurationChanged) {
-            durations.clear();
+            forgetSamples(durations);
         }
 
         const auto oldPacedPeriod = change.oldRefreshPeriod * currentSwapInterval;
-        const auto pipelineFrameTime = durations.getAverageFrameTime().getTime(PipelineMode::On);
-        const auto targetDuration =
-                pipelineFrameTime != 0ns ? pipelineFrameTime : change.swapDuration;
+        const auto livePipelineFrameTime =
+                durations.getAverageFrameTime().getTime(PipelineMode::On);
+        const auto rememberedPipelineFrameTime = livePipelineFrameTime != 0ns
+                ? livePipelineFrameTime
+                : mLastClearedPipelineFrameTime;
+        const auto targetDuration = rememberedPipelineFrameTime != 0ns ? rememberedPipelineFrameTime
+                                                                       : change.swapDuration;
         int32_t autoSwapInterval = calculateSwapInterval(targetDuration, change.newRefreshPeriod);
 
         const bool swapIntervalValid =
@@ -204,7 +210,7 @@ public:
         RefreshRateVote vote;
         bool configChanged = false;
         if (change.autoSwapIntervalThresholdChanged && !change.swapDurationChanged) {
-            durations.clear();
+            restartSamples(durations, rememberedPipelineFrameTime);
             // Report the re-clamp so the caller notifies swapIntervalChanged
             // listeners; app floor and refresh-period changes do not.
             configChanged = autoSwapInterval != currentSwapInterval;
@@ -237,6 +243,20 @@ public:
     }
 
 private:
+    // Sample clears go through forgetSamples() or restartSamples(), so each one
+    // decides whether mLastClearedPipelineFrameTime survives it.
+    void forgetSamples(FrameDurations& durations) {
+        durations.clear();
+        mLastClearedPipelineFrameTime = std::chrono::nanoseconds(0);
+    }
+
+    // Clears samples while keeping `pipelineFrameTime` until new samples or an
+    // explicit reset arrive.
+    void restartSamples(FrameDurations& durations, std::chrono::nanoseconds pipelineFrameTime) {
+        durations.clear();
+        mLastClearedPipelineFrameTime = pipelineFrameTime;
+    }
+
     RefreshRateVote voteClampedRefreshPeriod(int32_t swapInterval, const AutoSwapBounds& bounds,
                                              std::chrono::nanoseconds targetPeriod,
                                              std::chrono::nanoseconds minSwapDuration,
@@ -261,6 +281,9 @@ private:
     }
 
     DisplayRateController mDisplayRateController;
+    // Pipelined frame time of the last cleared window that preserves pacing,
+    // read by onDisplayTimingsChanged() while samples refill; zero when unknown.
+    std::chrono::nanoseconds mLastClearedPipelineFrameTime{0};
 };
 
 } // namespace swappy

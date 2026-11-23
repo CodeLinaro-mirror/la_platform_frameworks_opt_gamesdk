@@ -1738,4 +1738,27 @@ TEST_F(SwappyCommonHostTest, JitteredSteadyStateFramesDoNotStormFrameRateVotes) 
     EXPECT_LE(steadyVotes, 10u);
 }
 
+TEST_F(SwappyCommonHostTest, Discrete60And120HzPanelKeepsDownshiftWithoutOscillation) {
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s},
+                                   DisplayPanelModel::discrete60And120Hz(2));
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    ANativeWindow window{205};
+    harness.swappy().setANativeWindow(&window);
+
+    // 38ms GPU frames (39ms pipelined hint) step 60Hz to interval 3 (50ms) and
+    // vote ~25.6Hz, prompting the 60/120Hz panel to switch to 120Hz where
+    // 5 * 8.33ms = 41.67ms fits closely. The 60 -> 120Hz timing callback arrives
+    // 2 VSYNCs after durations.clear() and must preserve the downshift rather
+    // than resetting to interval 2 (60 FPS) and oscillating.
+    harness.runFrames(220, 4ms, 38ms);
+    ASSERT_EQ(harness.displayPeriod(), k120HzPeriod);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), 5 * k120HzPeriod);
+
+    for (int i = 0; i < 150; ++i) {
+        harness.runFrame(4ms, 38ms);
+        EXPECT_EQ(harness.displayPeriod(), k120HzPeriod);
+        EXPECT_EQ(harness.swappy().getSwapDuration(), 5 * k120HzPeriod);
+    }
+}
+
 } // namespace

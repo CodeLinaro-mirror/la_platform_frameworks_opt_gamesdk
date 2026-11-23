@@ -536,3 +536,173 @@ TEST(ClassicPacingImplTest, ExplicitSwapDurationChangeClearsSamples) {
                                          explicitSwapDurationChange);
     EXPECT_FALSE(durations.hasEnoughSamples());
 }
+
+TEST(ClassicPacingImplTest, DisplayTimingChangePreservesActiveDownshiftWhenSamplesCleared) {
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    feed(durations, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+
+    const PacingResult downshift =
+            pacing.updateSwapInterval(1, PipelineMode::On, durations, k60Hz, k60Hz, 50ms, true,
+                                      kSetFrameRateVotable);
+    ASSERT_TRUE(downshift.configChanged);
+    ASSERT_EQ(downshift.autoSwapInterval, 3);
+    ASSERT_FALSE(durations.hasEnoughSamples());
+
+    // Immediately after updateSwapInterval() steps 1 -> 3 (39ms pipelined hint)
+    // and clears samples, SurfaceFlinger switches 60Hz -> 120Hz: adopt interval
+    // 5 (41.67ms on 120Hz) without voting back to 60Hz.
+    const TimingChange downshifted60To120{
+            .oldRefreshPeriod = k60Hz,
+            .newRefreshPeriod = k120Hz,
+            .swapDuration = k60Hz,
+    };
+    const PacingResult preservedResult =
+            pacing.onDisplayTimingsChanged(downshift.autoSwapInterval, downshift.pipelineMode,
+                                           durations, downshifted60To120, kSetFrameRateVotable);
+    EXPECT_EQ(preservedResult.autoSwapInterval, 5);
+    EXPECT_FALSE(preservedResult.vote.emitted());
+
+    // Rebinding an ANativeWindow rearms the per-window vote without dropping the
+    // remembered frame-time hint (matching live FrameDurations across window swaps).
+    pacing.onWindowChanged();
+    const TimingChange windowAttach{
+            .oldRefreshPeriod = k60Hz,
+            .newRefreshPeriod = k60Hz,
+            .swapDuration = k60Hz,
+    };
+    const PacingResult windowResult =
+            pacing.onDisplayTimingsChanged(3, PipelineMode::On, durations, windowAttach,
+                                           kSetFrameRateVotable);
+    EXPECT_EQ(windowResult.autoSwapInterval, 3);
+    ASSERT_TRUE(windowResult.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*windowResult.vote.frameRateHz, 60.0f, 0.05f);
+
+    // Startup from a slow 30Hz mode with no prior config change adopts the 60Hz
+    // floor (interval 1) instead of carrying 33.3ms onto the 60Hz panel.
+    ClassicPacingImplementation freshPacing;
+    FrameDurations emptyDurations;
+    const TimingChange boot30To60{
+            .oldRefreshPeriod = k30Hz,
+            .newRefreshPeriod = k60Hz,
+            .swapDuration = k60Hz,
+    };
+    const PacingResult bootResult =
+            freshPacing.onDisplayTimingsChanged(1, PipelineMode::On, emptyDurations, boot30To60,
+                                                kSetFrameRateVotable);
+    EXPECT_EQ(bootResult.autoSwapInterval, 1);
+}
+
+TEST(ClassicPacingImplTest, FramePacingResetAndSwapDurationChangeForgetClearedFrameTime) {
+    const TimingChange switchTo120Hz{
+            .oldRefreshPeriod = k60Hz,
+            .newRefreshPeriod = k120Hz,
+            .swapDuration = k60Hz,
+    };
+
+    // A 1 -> 3 downshift remembers a 39ms pipelined frame time, which a later
+    // 60 -> 120Hz switch would turn into interval 5 (41.67ms).
+    ClassicPacingImplementation resetPacing;
+    FrameDurations resetDurations;
+    feed(resetDurations, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
+    const PacingResult resetDownshift =
+            resetPacing.updateSwapInterval(1, PipelineMode::On, resetDurations, k60Hz, k60Hz, 50ms,
+                                           true, kSetFrameRateVotable);
+    ASSERT_TRUE(resetDownshift.configChanged);
+
+    // A frame-pacing reset forgets it, so the switch adopts the 60Hz floor
+    // (interval 2) instead.
+    const PacingResult resetResult =
+            resetPacing.onFramePacingReset(resetDurations, k60Hz, k60Hz, kSetFrameRateVotable);
+    const PacingResult afterReset =
+            resetPacing.onDisplayTimingsChanged(resetResult.autoSwapInterval, PipelineMode::On,
+                                                resetDurations, switchTo120Hz,
+                                                kSetFrameRateVotable);
+    EXPECT_EQ(afterReset.autoSwapInterval, 2);
+
+    // So does an app swap-duration change, which clears samples without
+    // returning early.
+    ClassicPacingImplementation floorPacing;
+    FrameDurations floorDurations;
+    feed(floorDurations, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
+    const PacingResult floorDownshift =
+            floorPacing.updateSwapInterval(1, PipelineMode::On, floorDurations, k60Hz, k60Hz, 50ms,
+                                           true, kSetFrameRateVotable);
+    ASSERT_TRUE(floorDownshift.configChanged);
+
+    TimingChange floorChange = switchTo120Hz;
+    floorChange.swapDurationChanged = true;
+    const PacingResult afterFloorChange =
+            floorPacing.onDisplayTimingsChanged(floorDownshift.autoSwapInterval,
+                                                floorDownshift.pipelineMode, floorDurations,
+                                                floorChange, kSetFrameRateVotable);
+    EXPECT_EQ(afterFloorChange.autoSwapInterval, 2);
+}
+
+TEST(ClassicPacingImplTest, AutoSwapDisabledTimingChangeForgetsClearedFrameTime) {
+    // A 1 -> 3 downshift remembers a 39ms pipelined frame time. A timing update
+    // while auto swap interval is disabled forgets it, so once auto mode is back
+    // a 60 -> 120Hz switch during the refill adopts the 60Hz floor (interval 2),
+    // not interval 5 (41.67ms).
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    feed(durations, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
+    const PacingResult downshift =
+            pacing.updateSwapInterval(1, PipelineMode::On, durations, k60Hz, k60Hz, 50ms, true,
+                                      kSetFrameRateVotable);
+    ASSERT_TRUE(downshift.configChanged);
+
+    TimingChange autoOff{
+            .oldRefreshPeriod = k60Hz,
+            .newRefreshPeriod = k60Hz,
+            .swapDuration = k60Hz,
+    };
+    autoOff.autoSwapIntervalEnabled = false;
+    const PacingResult manual =
+            pacing.onDisplayTimingsChanged(downshift.autoSwapInterval, downshift.pipelineMode,
+                                           durations, autoOff, kSetFrameRateVotable);
+    ASSERT_EQ(manual.autoSwapInterval, 1);
+
+    const PacingResult afterReenable =
+            pacing.onDisplayTimingsChanged(manual.autoSwapInterval, manual.pipelineMode, durations,
+                                           TimingChange{
+                                                   .oldRefreshPeriod = k60Hz,
+                                                   .newRefreshPeriod = k120Hz,
+                                                   .swapDuration = k60Hz,
+                                           },
+                                           kSetFrameRateVotable);
+    EXPECT_EQ(afterReenable.autoSwapInterval, 2);
+}
+
+TEST(ClassicPacingImplTest, AutoSwapThresholdChangePreservesFrameTimeAcrossImmediateTimingSwitch) {
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    feed(durations, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+
+    const TimingChange loosenThreshold{
+            .oldRefreshPeriod = k60Hz,
+            .newRefreshPeriod = k60Hz,
+            .swapDuration = k60Hz,
+            .autoSwapIntervalThreshold = 50ms,
+            .autoSwapIntervalThresholdChanged = true,
+    };
+    const PacingResult loosened =
+            pacing.onDisplayTimingsChanged(2, PipelineMode::On, durations, loosenThreshold,
+                                           kSetFrameRateVotable);
+    ASSERT_EQ(loosened.autoSwapInterval, 3);
+    ASSERT_FALSE(durations.hasEnoughSamples());
+
+    const TimingChange switchTo120Hz{
+            .oldRefreshPeriod = k60Hz,
+            .newRefreshPeriod = k120Hz,
+            .swapDuration = k60Hz,
+            .autoSwapIntervalThreshold = 50ms,
+    };
+    const PacingResult afterSwitch =
+            pacing.onDisplayTimingsChanged(loosened.autoSwapInterval, loosened.pipelineMode,
+                                           durations, switchTo120Hz, kSetFrameRateVotable);
+    EXPECT_EQ(afterSwitch.autoSwapInterval, 5);
+    EXPECT_FALSE(afterSwitch.vote.emitted());
+}
