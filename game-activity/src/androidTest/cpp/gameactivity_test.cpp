@@ -1,8 +1,32 @@
+/*
+ * Copyright (C) 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <android/log.h>
 #include <jni.h>
+#include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
 
 #include "game-activity/native_app_glue/android_native_app_glue.h"
 
@@ -11,7 +35,17 @@
 #endif
 
 namespace {
-int on_pause_sleep_duration_ms = 0;
+
+// Short idle poll timeout (ms) so the native loop stays responsive without spinning at 0 ms.
+constexpr int kLooperIdlePollTimeoutMs = 2;
+
+constexpr useconds_t kUsPerMs = 1000;
+
+// Safety upper bound (ms) for a test-controlled destroy gate so a failed test never hangs
+// the native thread indefinitely.
+constexpr int kDestroyGateSafetyTimeoutMs = 10000;
+
+std::atomic<int32_t> g_on_pause_sleep_duration_ms{0};
 std::atomic<int> last_trim_memory_level{-1};
 std::atomic<int> last_key_code{-1};
 std::atomic<bool> reject_back_key{false};
@@ -20,22 +54,176 @@ bool key_event_filter(const GameActivityKeyEvent* event) {
     return !(reject_back_key && event->keyCode == AKEYCODE_BACK);
 }
 
-void record_key_events(struct android_app* app) {
-    android_input_buffer* input_buffer = android_app_swap_input_buffers(app);
-    if (input_buffer == nullptr) return;
-    for (uint64_t i = 0; i < input_buffer->keyEventsCount; ++i) {
-        last_key_code = input_buffer->keyEvents[i].keyCode;
+std::mutex g_state_mutex;
+std::condition_variable g_state_cv;
+struct android_app* g_current_app = nullptr;
+bool g_has_window = false;
+bool g_is_resumed = false;
+bool g_native_main_exited = true;
+
+JavaVM* g_vm = nullptr;
+jclass g_test_activity_class = nullptr;
+jmethodID g_run_sync_ui_work_method = nullptr;
+std::atomic<bool> g_destroy_posts_sync_ui_work{false};
+std::atomic<int32_t> g_destroy_ui_latch_timeout_ms{0};
+std::atomic<bool> g_destroy_ui_work_completed{false};
+
+// Set by a test to make android_main return before APP_CMD_DESTROY.
+std::atomic<bool> g_main_return_requested{false};
+std::atomic<bool> g_main_returned_with_window{false};
+
+// One-shot destroy gate and post-timeout GameTextInput probe state. Guarded by g_state_mutex.
+bool g_destroy_gate_enabled = false;
+bool g_destroy_gate_entered = false;
+bool g_destroy_gate_released = false;
+bool g_destroy_probe_text_input = false;
+std::string g_destroy_expected_text;
+std::atomic<bool> g_destroy_text_input_probe_ok{false};
+
+bool probe_game_text_input(GameActivity* activity, const char* expected_text) {
+    if (activity == nullptr) {
+        return false;
     }
-    android_app_clear_key_events(input_buffer);
-    android_app_clear_motion_events(input_buffer);
+    GameTextInput* text_input = GameActivity_getTextInput(activity);
+    if (text_input == nullptr) {
+        return false;
+    }
+    ARect insets = {-1, -1, -1, -1};
+    GameTextInput_getImeInsets(text_input, &insets);
+
+    struct ProbeContext {
+        const char* expected;
+        bool invoked;
+        bool valid_text;
+    } ctx{expected_text, false, false};
+
+    GameActivity_getTextInputState(
+            activity,
+            [](void* context, const GameTextInputState* state) {
+                auto* probe = static_cast<ProbeContext*>(context);
+                probe->invoked = true;
+                if (state == nullptr || state->text_UTF8 == nullptr) {
+                    return;
+                }
+                if (probe->expected == nullptr) {
+                    probe->valid_text = true;
+                    return;
+                }
+                const size_t expected_len = strlen(probe->expected);
+                probe->valid_text = (state->text_length >= 0 &&
+                                     static_cast<size_t>(state->text_length) == expected_len &&
+                                     memcmp(state->text_UTF8, probe->expected, expected_len) == 0 &&
+                                     state->text_UTF8[expected_len] == '\0');
+            },
+            &ctx);
+    return ctx.invoked && ctx.valid_text;
 }
-} // namespace
+
+void invoke_sync_ui_work_on_destroy() {
+    if (g_vm == nullptr) {
+        return;
+    }
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    const jint env_status = g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (env_status == JNI_EDETACHED) {
+        if (g_vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+            attached_here = true;
+        }
+    }
+    if (env != nullptr && g_test_activity_class != nullptr &&
+        g_run_sync_ui_work_method != nullptr) {
+        const jboolean completed =
+                env->CallStaticBooleanMethod(g_test_activity_class, g_run_sync_ui_work_method,
+                                             static_cast<jint>(
+                                                     g_destroy_ui_latch_timeout_ms.load()));
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        g_destroy_ui_work_completed.store(completed == JNI_TRUE);
+    }
+    if (attached_here) {
+        g_vm->DetachCurrentThread();
+    }
+}
 
 void handle_cmd(struct android_app* app, int32_t cmd) {
-    if (cmd == APP_CMD_PAUSE) {
-        if (on_pause_sleep_duration_ms > 0) {
-            usleep(on_pause_sleep_duration_ms * 1000);
+    switch (cmd) {
+        case APP_CMD_INIT_WINDOW: {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            if (g_current_app == app) {
+                g_has_window = (app->window != nullptr);
+                g_state_cv.notify_all();
+            }
+            break;
         }
+        case APP_CMD_TERM_WINDOW: {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            if (g_current_app == app) {
+                g_has_window = false;
+                g_state_cv.notify_all();
+            }
+            break;
+        }
+        case APP_CMD_RESUME: {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            if (g_current_app == app) {
+                g_is_resumed = true;
+                g_state_cv.notify_all();
+            }
+            break;
+        }
+        case APP_CMD_PAUSE: {
+            {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                if (g_current_app == app) {
+                    g_is_resumed = false;
+                    g_state_cv.notify_all();
+                }
+            }
+            const int32_t pause_sleep_ms = g_on_pause_sleep_duration_ms.load();
+            if (pause_sleep_ms > 0) {
+                usleep(static_cast<useconds_t>(pause_sleep_ms) * kUsPerMs);
+            }
+            break;
+        }
+        case APP_CMD_STOP: {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            if (g_current_app == app) {
+                g_is_resumed = false;
+                g_state_cv.notify_all();
+            }
+            break;
+        }
+        case APP_CMD_DESTROY: {
+            if (g_destroy_posts_sync_ui_work.exchange(false)) {
+                invoke_sync_ui_work_on_destroy();
+            }
+            bool should_probe = false;
+            std::string expected_text;
+            {
+                std::unique_lock<std::mutex> lock(g_state_mutex);
+                if (g_destroy_gate_enabled) {
+                    g_destroy_gate_enabled = false;
+                    g_destroy_gate_entered = true;
+                    g_state_cv.notify_all();
+                    g_state_cv.wait_for(lock,
+                                        std::chrono::milliseconds(kDestroyGateSafetyTimeoutMs),
+                                        [] { return g_destroy_gate_released; });
+                    should_probe = g_destroy_probe_text_input;
+                    g_destroy_probe_text_input = false;
+                    expected_text = g_destroy_expected_text;
+                }
+            }
+            if (should_probe) {
+                g_destroy_text_input_probe_ok.store(
+                        probe_game_text_input(app->activity, expected_text.c_str()));
+            }
+            break;
+        }
+        default:
+            break;
     }
     if (cmd == APP_CMD_LOW_MEMORY) {
         last_trim_memory_level = app->trimMemoryLevel;
@@ -47,11 +235,176 @@ void handle_cmd(struct android_app* app, int32_t cmd) {
 #endif
 }
 
+void drain_input_buffers(struct android_app* app) {
+    struct android_input_buffer* input_buffer = android_app_swap_input_buffers(app);
+    if (input_buffer != nullptr) {
+        for (uint64_t i = 0; i < input_buffer->keyEventsCount; ++i) {
+            last_key_code = input_buffer->keyEvents[i].keyCode;
+        }
+        android_app_clear_motion_events(input_buffer);
+        android_app_clear_key_events(input_buffer);
+    }
+}
+
+void mark_native_main_exited(struct android_app* app) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (g_current_app == app) {
+        g_current_app = nullptr;
+        g_has_window = false;
+        g_is_resumed = false;
+        g_native_main_exited = true;
+        g_state_cv.notify_all();
+    }
+}
+
+} // namespace
+
 extern "C" {
 
 JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_setOnPauseSleepDurationMs(
-        JNIEnv* env, jclass clazz, jint durationMs) {
-    on_pause_sleep_duration_ms = durationMs;
+        JNIEnv* /*env*/, jclass /*clazz*/, jint durationMs) {
+    g_on_pause_sleep_duration_ms.store(durationMs);
+}
+
+JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_resetNativeTestState(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    g_on_pause_sleep_duration_ms.store(0);
+    last_trim_memory_level.store(-1);
+    last_key_code.store(-1);
+    reject_back_key.store(false);
+    g_destroy_posts_sync_ui_work.store(false);
+    g_destroy_ui_latch_timeout_ms.store(0);
+    g_destroy_ui_work_completed.store(false);
+    g_main_return_requested.store(false);
+    g_main_returned_with_window.store(false);
+    g_destroy_text_input_probe_ok.store(false);
+
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    g_destroy_gate_enabled = false;
+    g_destroy_gate_entered = false;
+    g_destroy_gate_released = true;
+    g_destroy_probe_text_input = false;
+    g_destroy_expected_text.clear();
+    g_state_cv.notify_all();
+}
+
+JNIEXPORT jboolean JNICALL Java_com_google_androidgamesdk_TestGameActivity_waitForNativeWindowReady(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint timeoutMs) {
+    std::unique_lock<std::mutex> lock(g_state_mutex);
+    return g_state_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                               [] {
+                                   return g_current_app != nullptr && g_has_window && g_is_resumed;
+                               })
+            ? JNI_TRUE
+            : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_configureDestroySyncUiWork(
+        JNIEnv* env, jclass clazz, jboolean enabled, jint latchTimeoutMs) {
+    if (g_vm == nullptr) {
+        env->GetJavaVM(&g_vm);
+    }
+    if (g_test_activity_class == nullptr) {
+        g_test_activity_class = static_cast<jclass>(env->NewGlobalRef(clazz));
+    }
+    if (g_run_sync_ui_work_method == nullptr && g_test_activity_class != nullptr) {
+        g_run_sync_ui_work_method =
+                env->GetStaticMethodID(g_test_activity_class, "runSyncUiWorkFromNativeDestroy",
+                                       "(I)Z");
+    }
+    g_destroy_ui_work_completed.store(false);
+    g_destroy_ui_latch_timeout_ms.store(latchTimeoutMs);
+    g_destroy_posts_sync_ui_work.store(enabled == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_didNativeDestroyUiWorkComplete(JNIEnv* /*env*/,
+                                                                               jclass /*clazz*/) {
+    return g_destroy_ui_work_completed.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_google_androidgamesdk_TestGameActivity_waitForNativeMainExit(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint timeoutMs) {
+    std::unique_lock<std::mutex> lock(g_state_mutex);
+    const bool exited = g_state_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                                            [] { return g_native_main_exited; });
+    return exited ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_requestNativeMainReturn(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    g_main_return_requested.store(true);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_didNativeMainReturnWithWindow(JNIEnv* /*env*/,
+                                                                              jclass /*clazz*/) {
+    return g_main_returned_with_window.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_probeActiveGameTextInputState(
+        JNIEnv* env, jclass /*clazz*/, jstring expectedText) {
+    std::string expected;
+    const char* expected_cstr = nullptr;
+    if (expectedText != nullptr) {
+        const char* chars = env->GetStringUTFChars(expectedText, nullptr);
+        if (chars != nullptr) {
+            expected.assign(chars);
+            env->ReleaseStringUTFChars(expectedText, chars);
+            expected_cstr = expected.c_str();
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (g_current_app == nullptr || g_current_app->activity == nullptr) {
+        return JNI_FALSE;
+    }
+    return probe_game_text_input(g_current_app->activity, expected_cstr) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_configureDestroyTextInputProbe(
+        JNIEnv* env, jclass /*clazz*/, jboolean enabled, jstring expectedText) {
+    std::string expected;
+    if (expectedText != nullptr) {
+        const char* chars = env->GetStringUTFChars(expectedText, nullptr);
+        if (chars != nullptr) {
+            expected.assign(chars);
+            env->ReleaseStringUTFChars(expectedText, chars);
+        }
+    }
+    g_destroy_text_input_probe_ok.store(false);
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    g_destroy_gate_enabled = (enabled == JNI_TRUE);
+    g_destroy_gate_entered = false;
+    g_destroy_gate_released = (enabled != JNI_TRUE);
+    g_destroy_probe_text_input = (enabled == JNI_TRUE);
+    g_destroy_expected_text = std::move(expected);
+    g_state_cv.notify_all();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_waitForNativeDestroyGateEntered(JNIEnv* /*env*/,
+                                                                                jclass /*clazz*/,
+                                                                                jint timeoutMs) {
+    std::unique_lock<std::mutex> lock(g_state_mutex);
+    return g_state_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                               [] { return g_destroy_gate_entered; })
+            ? JNI_TRUE
+            : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_releaseNativeDestroyGate(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    g_destroy_gate_released = true;
+    g_state_cv.notify_all();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_didDestroyTextInputProbeSucceed(JNIEnv* /*env*/,
+                                                                                jclass /*clazz*/) {
+    return g_destroy_text_input_probe_ok.load() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL
@@ -100,21 +453,54 @@ Java_com_google_androidgamesdk_TestGameActivity_getPinchScaleFactorAxisValue(JNI
 void android_main(struct android_app* app) {
     app->onAppCmd = handle_cmd;
     android_app_set_key_event_filter(app, key_event_filter);
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_current_app = app;
+        g_has_window = (app->window != nullptr);
+        g_is_resumed = (app->activityState == APP_CMD_RESUME);
+        g_native_main_exited = false;
+        g_state_cv.notify_all();
+    }
 
     while (true) {
-        int events;
-        struct android_poll_source* source;
+        int events = 0;
+        struct android_poll_source* source = nullptr;
 
-        while (ALooper_pollOnce(0, nullptr, &events, (void**)&source) >= 0) {
-            if (source) source->process(app, source);
-            record_key_events(app);
+        int poll_timeout_ms = kLooperIdlePollTimeoutMs;
+
+        while (ALooper_pollOnce(poll_timeout_ms, nullptr, &events,
+                                reinterpret_cast<void**>(&source)) >= 0) {
+            poll_timeout_ms = 0;
+            if (source != nullptr) {
+                source->process(app, source);
+            }
+            drain_input_buffers(app);
             if (app->destroyRequested) {
 #ifdef AGDK_COVERAGE
                 agdk::testing::FlushGcovCounters();
 #endif
+                mark_native_main_exited(app);
                 return;
             }
         }
+
+        drain_input_buffers(app);
+
+        // A test can make android_main return here without APP_CMD_TERM_WINDOW, so that
+        // app->window stays set, as in an application that leaves its main loop early.
+        const bool return_requested = g_main_return_requested.exchange(false);
+        if (return_requested) {
+            g_main_returned_with_window.store(app->window != nullptr);
+        }
+
+        if (app->destroyRequested || return_requested) {
+#ifdef AGDK_COVERAGE
+            agdk::testing::FlushGcovCounters();
+#endif
+            mark_native_main_exited(app);
+            return;
+        }
     }
 }
-}
+
+} // extern "C"

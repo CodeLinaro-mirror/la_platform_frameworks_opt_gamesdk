@@ -35,25 +35,41 @@
 #include <system_utils.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "GameActivityEvents_internal.h"
+#include "GameActivity_internal.h"
+
+struct NativeCode;
 
 namespace {
 
 static std::atomic<bool> g_methodsRegistered(false);
 
+// Guards the process-wide GameTextInput singleton lifetime and owner pointer
+// across UI-thread init/detach and off-thread NativeCode finalization.
+static std::mutex g_gameTextInputLifecycleMutex;
+static int g_gameTextInputRefCount = 0;
+static NativeCode* g_gameTextInputOwner = nullptr;
+
 struct OwnedGameTextInputState {
     OwnedGameTextInputState& operator=(const GameTextInputState& rhs) {
         inner = rhs;
-        owned_string = std::string(rhs.text_UTF8, rhs.text_length);
-        inner.text_UTF8 = owned_string.data();
+        if (rhs.text_UTF8 != nullptr && rhs.text_length > 0) {
+            owned_string.assign(rhs.text_UTF8, static_cast<size_t>(rhs.text_length));
+        } else {
+            owned_string.clear();
+            inner.text_length = 0;
+        }
+        inner.text_UTF8 = owned_string.c_str();
         return *this;
     }
-    GameTextInputState inner;
+    GameTextInputState inner{};
     std::string owned_string;
 };
 
@@ -255,6 +271,8 @@ struct NativeCode : public GameActivity {
         memset(&insetsState, 0, sizeof(insetsState));
         nativeWindow = NULL;
         mainWorkRead = mainWorkWrite = -1;
+        looper = NULL;
+        javaAssetManager = NULL;
         gameTextInput = NULL;
         softwareKeyboardVisible = false;
         sdkVersion = gamesdk::GetSystemPropAsInt("ro.build.version.sdk");
@@ -262,27 +280,123 @@ struct NativeCode : public GameActivity {
     }
 
     ~NativeCode() {
+        detachFromUiThread();
+        releaseGameTextInputRef(false);
+        if (mainWorkRead >= 0) {
+            close(mainWorkRead);
+            mainWorkRead = -1;
+        }
+        if (mainWorkWrite >= 0) {
+            close(mainWorkWrite);
+            mainWorkWrite = -1;
+        }
+    }
+
+    void retainReference() {
+        refCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void releaseReference(JNIEnv* knownValidEnv) {
+        if (refCount.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+            return;
+        }
+        releaseGameTextInputRef(knownValidEnv != nullptr);
+        deleteGlobalRefs(knownValidEnv);
+        delete this;
+    }
+
+    void releaseGameTextInputRef(bool onUiThread) {
+        std::lock_guard<std::mutex> lock(g_gameTextInputLifecycleMutex);
+        if (!holdsGameTextInputRef) {
+            return;
+        }
+        holdsGameTextInputRef = false;
+        GameTextInput* textInput = gameTextInput;
+        gameTextInput = NULL;
+        if (g_gameTextInputOwner == this) {
+            g_gameTextInputOwner = nullptr;
+        }
+        if (g_gameTextInputRefCount > 0) {
+            --g_gameTextInputRefCount;
+        }
+        if (g_gameTextInputRefCount == 0 && textInput != NULL) {
+            if (onUiThread) {
+                GameTextInput_destroy(textInput);
+            } else {
+                ALOGW("Deferring GameTextInput_destroy after off-thread teardown");
+            }
+        }
+    }
+
+    void detachFromUiThread() {
+        if (destroyed.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
         if (callbacks.onDestroy != NULL) {
             callbacks.onDestroy(this);
         }
-        if (env != NULL) {
+        {
+            std::lock_guard<std::mutex> lock(g_gameTextInputLifecycleMutex);
+            if (gameTextInput != NULL && g_gameTextInputOwner == this) {
+                GameTextInput_setEventCallback(gameTextInput, nullptr, nullptr);
+                GameTextInput_setImeInsetsCallback(gameTextInput, nullptr, nullptr);
+                GameTextInput_setInputConnection(gameTextInput, nullptr);
+                g_gameTextInputOwner = nullptr;
+            }
+        }
+        if (looper != NULL) {
+            if (mainWorkRead >= 0) {
+                ALooper_removeFd(looper, mainWorkRead);
+            }
+            ALooper_release(looper);
+            looper = NULL;
+        }
+        setSurface(NULL);
+        // Clear the UI-thread JNIEnv* so off-thread finalization never uses a
+        // thread-bound JNIEnv pointer.
+        env = NULL;
+    }
+
+    void deleteGlobalRefs(JNIEnv* knownValidEnv) {
+        if (javaGameActivity == NULL && javaAssetManager == NULL) {
+            return;
+        }
+        JNIEnv* jniEnv = knownValidEnv;
+        bool attachedHere = false;
+        if (jniEnv == NULL && vm != NULL) {
+            jint getEnvRes = vm->GetEnv(reinterpret_cast<void**>(&jniEnv), JNI_VERSION_1_6);
+            if (getEnvRes == JNI_EDETACHED) {
+                if (vm->AttachCurrentThread(&jniEnv, NULL) == JNI_OK) {
+                    attachedHere = true;
+                } else {
+                    jniEnv = NULL;
+                }
+            } else if (getEnvRes != JNI_OK) {
+                jniEnv = NULL;
+            }
+        }
+        if (jniEnv != NULL) {
             if (javaGameActivity != NULL) {
-                env->DeleteGlobalRef(javaGameActivity);
+                jniEnv->DeleteGlobalRef(javaGameActivity);
+                javaGameActivity = NULL;
             }
             if (javaAssetManager != NULL) {
-                env->DeleteGlobalRef(javaAssetManager);
+                jniEnv->DeleteGlobalRef(javaAssetManager);
+                javaAssetManager = NULL;
             }
+            if (attachedHere) {
+                vm->DetachCurrentThread();
+            }
+        } else {
+            ALOGW("Failed to obtain JNIEnv to delete GameActivity global references");
         }
-        GameTextInput_destroy(gameTextInput);
-        if (looper != NULL && mainWorkRead >= 0) {
-            ALooper_removeFd(looper, mainWorkRead);
-        }
-        ALooper_release(looper);
-        looper = NULL;
+    }
 
-        setSurface(NULL);
-        if (mainWorkRead >= 0) close(mainWorkRead);
-        if (mainWorkWrite >= 0) close(mainWorkWrite);
+    void postWork(int32_t cmd, int64_t arg1 = 0, int64_t arg2 = 0, int64_t arg3 = 0) {
+        if (destroyed.load(std::memory_order_acquire) || mainWorkWrite < 0) {
+            return;
+        }
+        write_work(mainWorkWrite, cmd, arg1, arg2, arg3);
     }
 
     void setSurface(jobject _surface) {
@@ -316,6 +430,7 @@ struct NativeCode : public GameActivity {
     jobject javaAssetManager;
 
     GameTextInput* gameTextInput;
+    bool holdsGameTextInputRef = false;
     // Set by users in GameActivity_setTextInputState, then passed to
     // GameTextInput.
     OwnedGameTextInputState gameTextInputState;
@@ -323,49 +438,81 @@ struct NativeCode : public GameActivity {
 
     ARect insetsState[GAMECOMMON_INSETS_TYPE_COUNT];
     bool softwareKeyboardVisible;
+
+    std::atomic<int> refCount{1};
+    std::atomic<bool> destroyed{false};
 };
 
 static void readConfigurationValues(NativeCode* code, jobject javaConfig);
 
+extern "C" void GameActivity_retainInternal(GameActivity* activity) {
+    if (activity == nullptr) return;
+    static_cast<NativeCode*>(activity)->retainReference();
+}
+
+extern "C" void GameActivity_releaseInternal(GameActivity* activity) {
+    if (activity == nullptr) return;
+    static_cast<NativeCode*>(activity)->releaseReference(nullptr);
+}
+
 extern "C" void GameActivity_finish(GameActivity* activity) {
     NativeCode* code = static_cast<NativeCode*>(activity);
-    write_work(code->mainWorkWrite, CMD_FINISH, 0);
+    code->postWork(CMD_FINISH, 0);
 }
 
 extern "C" void GameActivity_setWindowFlags(GameActivity* activity, uint32_t values,
                                             uint32_t mask) {
     NativeCode* code = static_cast<NativeCode*>(activity);
-    write_work(code->mainWorkWrite, CMD_SET_WINDOW_FLAGS, values, mask);
+    code->postWork(CMD_SET_WINDOW_FLAGS, values, mask);
 }
 
 extern "C" void GameActivity_showSoftInput(GameActivity* activity, uint32_t flags) {
     NativeCode* code = static_cast<NativeCode*>(activity);
-    write_work(code->mainWorkWrite, CMD_SHOW_SOFT_INPUT, flags);
+    code->postWork(CMD_SHOW_SOFT_INPUT, flags);
 }
 
 extern "C" void GameActivity_restartInput(GameActivity* activity) {
     NativeCode* code = static_cast<NativeCode*>(activity);
-    write_work(code->mainWorkWrite, CMD_RESTART_INPUT);
+    code->postWork(CMD_RESTART_INPUT);
 }
 
 extern "C" void GameActivity_setTextInputState(GameActivity* activity,
                                                const GameTextInputState* state) {
     NativeCode* code = static_cast<NativeCode*>(activity);
+    if (code->destroyed.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(code->gameTextInputStateMutex);
     code->gameTextInputState = *state;
-    write_work(code->mainWorkWrite, CMD_SET_SOFT_INPUT_STATE);
+    code->postWork(CMD_SET_SOFT_INPUT_STATE);
 }
 
 extern "C" void GameActivity_getTextInputState(GameActivity* activity,
                                                GameTextInputGetStateCallback callback,
                                                void* context) {
+    if (callback == nullptr) return;
     NativeCode* code = static_cast<NativeCode*>(activity);
-    return GameTextInput_getState(code->gameTextInput, callback, context);
+    std::optional<OwnedGameTextInputState> stateCopy;
+    {
+        std::lock_guard<std::mutex> lock(g_gameTextInputLifecycleMutex);
+        if (code->gameTextInput != nullptr) {
+            GameTextInput_getState(
+                    code->gameTextInput,
+                    [](void* ctx, const GameTextInputState* s) {
+                        if (s != nullptr) {
+                            auto* out = static_cast<std::optional<OwnedGameTextInputState>*>(ctx);
+                            out->emplace() = *s;
+                        }
+                    },
+                    &stateCopy);
+        }
+    }
+    if (stateCopy) {
+        callback(context, &stateCopy->inner);
+    }
 }
 
 extern "C" void GameActivity_hideSoftInput(GameActivity* activity, uint32_t flags) {
     NativeCode* code = static_cast<NativeCode*>(activity);
-    write_work(code->mainWorkWrite, CMD_HIDE_SOFT_INPUT, flags);
+    code->postWork(CMD_HIDE_SOFT_INPUT, flags);
 }
 
 extern "C" void GameActivity_getWindowInsets(GameActivity* activity, GameCommonInsetsType type,
@@ -382,6 +529,10 @@ extern "C" bool GameActivity_isSoftwareKeyboardVisible(GameActivity* activity) {
 
 extern "C" GameTextInput* GameActivity_getTextInput(const GameActivity* activity) {
     const NativeCode* code = static_cast<const NativeCode*>(activity);
+    // Synchronizes the pointer read against initialization and teardown. The returned
+    // GameTextInput singleton stays live while the native thread holds its NativeCode
+    // reference and is not freed if the UI-thread onDestroy wait times out.
+    std::lock_guard<std::mutex> lock(g_gameTextInputLifecycleMutex);
     return code->gameTextInput;
 }
 
@@ -533,11 +684,19 @@ static jlong initializeNativeCode_native(JNIEnv* env, jobject javaGameActivity,
 
     GameActivity_onCreate(code, rawSavedState, rawSavedSize);
 
-    code->gameTextInput = GameTextInput_init(env, 0);
-    GameTextInput_setEventCallback(code->gameTextInput,
-                                   reinterpret_cast<GameTextInputEventCallback>(
-                                           code->callbacks.onTextInputEvent),
-                                   code);
+    {
+        std::lock_guard<std::mutex> lock(g_gameTextInputLifecycleMutex);
+        code->gameTextInput = GameTextInput_init(env, 0);
+        if (code->gameTextInput != NULL) {
+            ++g_gameTextInputRefCount;
+            code->holdsGameTextInputRef = true;
+            g_gameTextInputOwner = code;
+            GameTextInput_setEventCallback(code->gameTextInput,
+                                           reinterpret_cast<GameTextInputEventCallback>(
+                                                   code->callbacks.onTextInputEvent),
+                                           code);
+        }
+    }
 
     if (rawSavedState != NULL) {
         env->ReleaseByteArrayElements(savedState, rawSavedState, 0);
@@ -555,8 +714,9 @@ static jstring getDlError_native(JNIEnv* env, jobject javaGameActivity) {
 static void terminateNativeCode_native(JNIEnv* env, jobject javaGameActivity, jlong handle) {
     LOG_TRACE("terminateNativeCode_native");
     if (handle != 0) {
-        NativeCode* code = (NativeCode*)handle;
-        delete code;
+        NativeCode* code = reinterpret_cast<NativeCode*>(handle);
+        code->detachFromUiThread();
+        code->releaseReference(env);
     }
 }
 
@@ -851,7 +1011,7 @@ extern "C" void GameActivity_setImeEditorInfo(GameActivity* activity, GameTextIn
                                               GameTextInputActionType actionId,
                                               GameTextInputImeOptions imeOptions) {
     NativeCode* code = static_cast<NativeCode*>(activity);
-    write_work(code->mainWorkWrite, CMD_SET_IME_EDITOR_INFO, inputType, actionId, imeOptions);
+    code->postWork(CMD_SET_IME_EDITOR_INFO, inputType, actionId, imeOptions);
 }
 
 extern "C" int GameActivity_getColorMode(GameActivity*) {
