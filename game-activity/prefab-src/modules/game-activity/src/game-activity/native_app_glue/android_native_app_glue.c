@@ -19,6 +19,7 @@
 #include <android/log.h>
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -27,10 +28,24 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../GameActivityEvents_internal.h"
 #include "../GameActivity_internal.h"
 
 #define NATIVE_APP_GLUE_MOTION_EVENTS_DEFAULT_BUF_SIZE 16
 #define NATIVE_APP_GLUE_KEY_EVENTS_DEFAULT_BUF_SIZE 4
+
+/*
+ * Upper bounds on buffered motion and key events per swap buffer while the
+ * native game thread is stalled (e.g. during shader compilation or asset
+ * streaming).
+ *
+ * At ~1.9 KB per GameActivityMotionEvent, 1,024 motion events (~1.95 MB per
+ * buffer, > 4 seconds of 240 Hz touch input) and 256 key events prevent
+ * unbounded heap growth and OOM aborts during prolonged stalls while keeping
+ * recent input intact.
+ */
+#define NATIVE_APP_GLUE_MOTION_EVENTS_MAX_BUF_SIZE 1024
+#define NATIVE_APP_GLUE_KEY_EVENTS_MAX_BUF_SIZE 256
 
 /*
  * Maximum cumulative UI-thread wait across an entire backgrounding transition
@@ -69,13 +84,12 @@
 #define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "threaded_app", __VA_ARGS__))
 #define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "threaded_app", __VA_ARGS__))
 #define LOGW(...) ((void)__android_log_print(ANDROID_LOG_WARN, "threaded_app", __VA_ARGS__))
-#define LOGW_ONCE(...)                 \
-    do {                               \
-        static bool alogw_once = true; \
-        if (alogw_once) {              \
-            alogw_once = false;        \
-            LOGW(__VA_ARGS__);         \
-        }                              \
+#define LOGW_ONCE(...)                                                   \
+    do {                                                                 \
+        static bool alogw_once = true;                                   \
+        if (__atomic_exchange_n(&alogw_once, false, __ATOMIC_RELAXED)) { \
+            LOGW(__VA_ARGS__);                                           \
+        }                                                                \
     } while (0)
 
 /* For debug builds, always enable the debug traces in this library */
@@ -131,6 +145,16 @@ struct android_app_impl {
      * destroyed queued generation wakes immediately and skips android_main.
      * Protected by g_android_main_mutex. */
     bool destroyPending;
+
+    /* Bitmask (1U << cmd) of coalesced commands currently queued in msgpipe
+     * (notifications, TOUCH_EVENT, KEY_EVENT, SOFTWARE_KB_VIS_CHANGED).
+     * Protected by app.mutex. */
+    uint32_t pendingCmdMask;
+
+    /* Per-instance warning latches for motion (coalescing or eviction) and
+     * key buffer overflow or growth failure. Protected by app.mutex. */
+    bool motionOverflowWarned;
+    bool keyOverflowWarned;
 };
 
 #if defined(__cplusplus)
@@ -275,24 +299,19 @@ static void free_saved_state(struct android_app* android_app) {
 }
 
 /*
- * Reads the next deliverable command from android_app->msgread into *out_cmd,
- * retrying on EINTR and applying read-time window and saved-state transitions.
- * Because msgread is blocking and ALooper_pollOnce() guarantees only the first
- * byte, retries after dropping a stale window command run a zero-timeout
- * poll(POLLIN) to avoid blocking. Returns true after writing *out_cmd,
- * preserving -1 for custom commands. Returns false on read or poll failure,
- * EOF, or an empty pipe after a drop, leaving *out_cmd unchanged.
+ * Reads the next deliverable command from the non-blocking android_app->msgread
+ * pipe into *out_cmd, retrying on EINTR. For library commands (0 <= cmd < 32),
+ * acquires android_app->mutex once to clear the pendingCmdMask coalescing bit
+ * and apply read-time window and saved-state transitions. Commands outside
+ * [0, 31] bypass the lock. Loops immediately after dropping a stale window
+ * command, and returns false on EAGAIN or EWOULDBLOCK without blocking.
+ * Returns true after writing *out_cmd, preserving -1 for custom commands.
+ * Returns false when no command is available or on read error or EOF, leaving
+ * *out_cmd unchanged.
  */
 static bool android_app_try_read_cmd(struct android_app* android_app, int8_t* out_cmd) {
     struct android_app_impl* impl = to_impl(android_app);
-    bool checkReady = false;
     for (;;) {
-        if (checkReady) {
-            struct pollfd pfd = {android_app->msgread, POLLIN, 0};
-            if (poll(&pfd, 1, 0) <= 0) {
-                return false;
-            }
-        }
         int8_t cmd;
         ssize_t bytes_read;
         do {
@@ -300,51 +319,57 @@ static bool android_app_try_read_cmd(struct android_app* android_app, int8_t* ou
         } while (bytes_read < 0 && errno == EINTR);
 
         if (bytes_read != (ssize_t)sizeof(cmd)) {
-            LOGE("No data on command pipe!");
+            if (bytes_read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                LOGV("No data currently available on non-blocking command pipe");
+            } else {
+                LOGE("No data on command pipe!");
+            }
             return false;
         }
 
-        if (cmd == APP_CMD_INIT_WINDOW) {
-            /*
-             * Match each read INIT_WINDOW against unreadInits and
-             * cancelledInits in FIFO order. Skip it when cancelledInits > 0
-             * because an earlier queued surface was destroyed before read.
-             * Otherwise acquire pendingWindow under android_app->mutex and
-             * release any previous window ref after unlocking so teardown
-             * never runs under the lock.
-             */
+        if (cmd >= 0 && cmd < 32) {
             ANativeWindow* staleWindow = NULL;
             bool skipped = false;
             pthread_mutex_lock(&android_app->mutex);
-            if (impl->unreadInits > 0) {
-                --impl->unreadInits;
-            }
-            if (impl->cancelledInits > 0) {
-                --impl->cancelledInits;
-                skipped = true;
-            } else {
-                staleWindow = android_app->window;
-                android_app->window = android_app->pendingWindow;
-                if (android_app->window != NULL) {
-                    ANativeWindow_acquire(android_app->window);
+            impl->pendingCmdMask &= ~(1U << (uint32_t)cmd);
+            if (cmd == APP_CMD_INIT_WINDOW) {
+                /*
+                 * Match each read INIT_WINDOW against unreadInits and
+                 * cancelledInits in FIFO order. Skip it when cancelledInits > 0
+                 * because an earlier queued surface was destroyed before read.
+                 * Otherwise acquire pendingWindow under android_app->mutex and
+                 * release any previous window ref after unlocking so teardown
+                 * never runs under the lock.
+                 */
+                if (impl->unreadInits > 0) {
+                    --impl->unreadInits;
                 }
+                if (impl->cancelledInits > 0) {
+                    --impl->cancelledInits;
+                    skipped = true;
+                } else {
+                    staleWindow = android_app->window;
+                    android_app->window = android_app->pendingWindow;
+                    if (android_app->window != NULL) {
+                        ANativeWindow_acquire(android_app->window);
+                    }
+                }
+            } else if ((cmd == APP_CMD_WINDOW_RESIZED || cmd == APP_CMD_WINDOW_REDRAW_NEEDED) &&
+                       android_app->window == NULL) {
+                // These commands were queued for a surface that was destroyed before this thread
+                // read its APP_CMD_INIT_WINDOW. There is no window to resize or redraw, so drop
+                // them.
+                skipped = true;
+            } else if (cmd == APP_CMD_SAVE_STATE) {
+                free_saved_state_locked(android_app);
             }
             pthread_mutex_unlock(&android_app->mutex);
             if (staleWindow != NULL) {
                 ANativeWindow_release(staleWindow);
             }
             if (skipped) {
-                checkReady = true;
                 continue;
             }
-        } else if ((cmd == APP_CMD_WINDOW_RESIZED || cmd == APP_CMD_WINDOW_REDRAW_NEEDED) &&
-                   android_app->window == NULL) {
-            // These commands were queued for a surface that was destroyed before this thread
-            // read its APP_CMD_INIT_WINDOW. There is no window to resize or redraw, so drop them.
-            checkReady = true;
-            continue;
-        } else if (cmd == APP_CMD_SAVE_STATE) {
-            free_saved_state(android_app);
         }
 
         *out_cmd = cmd;
@@ -705,6 +730,16 @@ static bool default_motion_filter(const GameActivityMotionEvent* event) {
 // Native activity interaction (called from main thread)
 // --------------------------------------------------------------------
 
+/*
+ * Adds O_NONBLOCK to fd without clearing existing status flags. Returns true
+ * on success, or false if fcntl(F_GETFL) or fcntl(F_SETFL) fails (preserving
+ * errno).
+ */
+static bool set_fd_nonblocking(int fd) {
+    const int flags = fcntl(fd, F_GETFL, 0);
+    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
 static struct android_app* android_app_create(GameActivity* activity, void* savedState,
                                               size_t savedStateSize) {
     struct android_app_impl* impl =
@@ -766,6 +801,13 @@ static struct android_app* android_app_create(GameActivity* activity, void* save
     android_app->msgread = msgpipe[0];
     android_app->msgwrite = msgpipe[1];
 
+    if (!set_fd_nonblocking(android_app->msgread) || !set_fd_nonblocking(android_app->msgwrite)) {
+        LOGE("could not set command pipe non-blocking: %s", strerror(errno));
+        impl->refCount = 1;
+        android_app_release_ref(impl);
+        return NULL;
+    }
+
     android_app->keyEventFilter = default_key_filter;
     android_app->motionEventFilter = default_motion_filter;
 
@@ -788,12 +830,68 @@ static struct android_app* android_app_create(GameActivity* activity, void* save
     return android_app;
 }
 
+/*
+ * Returns true for lifecycle and window commands whose drop on a full
+ * non-blocking pipe logs LOGE every time rather than LOGW_ONCE.
+ */
+static bool is_critical_lifecycle_cmd(int8_t cmd) {
+    switch (cmd) {
+        case APP_CMD_INIT_WINDOW:
+        case APP_CMD_TERM_WINDOW:
+        case APP_CMD_START:
+        case APP_CMD_RESUME:
+        case APP_CMD_PAUSE:
+        case APP_CMD_STOP:
+        case APP_CMD_SAVE_STATE:
+        case APP_CMD_DESTROY:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool android_app_write_cmd(struct android_app* android_app, int8_t cmd) {
-    if (write(android_app->msgwrite, &cmd, sizeof(cmd)) != sizeof(cmd)) {
-        LOGE("Failure writing android_app cmd: %s", strerror(errno));
+    ssize_t written;
+    do {
+        written = write(android_app->msgwrite, &cmd, sizeof(cmd));
+    } while (written < 0 && errno == EINTR);
+
+    if (written != (ssize_t)sizeof(cmd)) {
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (is_critical_lifecycle_cmd(cmd)) {
+                LOGE("Command pipe full while writing %s (cmd=%d); dropping non-blocking write",
+                     android_app_get_cmd_name(cmd), (int)cmd);
+            } else {
+                LOGW_ONCE("Command pipe full while writing %s (cmd=%d); dropping non-blocking "
+                          "write",
+                          android_app_get_cmd_name(cmd), (int)cmd);
+            }
+        } else {
+            LOGE("Failure writing android_app %s (cmd=%d): %s", android_app_get_cmd_name(cmd),
+                 (int)cmd, strerror(errno));
+        }
         return false;
     }
     return true;
+}
+
+/*
+ * Writes cmd to msgwrite only if its pendingCmdMask bit is clear, and sets
+ * the bit on a successful write. The caller must hold impl->app.mutex and
+ * pass a library command in [0, 31].
+ */
+static void write_coalesced_cmd_locked(struct android_app_impl* impl, int8_t cmd) {
+    const uint32_t bit = 1U << (uint32_t)cmd;
+    if ((impl->pendingCmdMask & bit) == 0 && android_app_write_cmd(&impl->app, cmd)) {
+        impl->pendingCmdMask |= bit;
+    }
+}
+
+/* Acquires android_app->mutex and delegates to write_coalesced_cmd_locked. */
+static void write_coalesced_cmd(struct android_app* android_app, int8_t cmd) {
+    pthread_mutex_lock(&android_app->mutex);
+    write_coalesced_cmd_locked(to_impl(android_app), cmd);
+    pthread_mutex_unlock(&android_app->mutex);
 }
 
 static void android_app_set_window(struct android_app* android_app, ANativeWindow* window) {
@@ -819,6 +917,10 @@ static void android_app_set_window(struct android_app* android_app, ANativeWindo
     if (window != NULL) {
         if (android_app_write_cmd(android_app, APP_CMD_INIT_WINDOW)) {
             request_background_budget_reset_locked(impl);
+            // Resize and redraw commands that are still unread belong to an earlier surface.
+            // Clear their bits, so that this surface can queue its own commands after its init.
+            impl->pendingCmdMask &= ~((1U << (uint32_t)APP_CMD_WINDOW_RESIZED) |
+                                      (1U << (uint32_t)APP_CMD_WINDOW_REDRAW_NEEDED));
             android_app->pendingWindow = window;
             ++impl->unreadInits;
             window = NULL;
@@ -945,7 +1047,7 @@ static void onStop(GameActivity* activity) {
 
 static void onConfigurationChanged(GameActivity* activity) {
     LOGV("ConfigurationChanged: %p", activity);
-    android_app_write_cmd(ToApp(activity), APP_CMD_CONFIG_CHANGED);
+    write_coalesced_cmd(ToApp(activity), APP_CMD_CONFIG_CHANGED);
 }
 
 static void onTrimMemory(GameActivity* activity, int level) {
@@ -955,8 +1057,7 @@ static void onTrimMemory(GameActivity* activity, int level) {
 
     pthread_mutex_lock(&android_app->mutex);
     android_app->pendingTrimMemoryLevel = level;
-
-    android_app_write_cmd(android_app, APP_CMD_LOW_MEMORY);
+    write_coalesced_cmd_locked(to_impl(android_app), APP_CMD_LOW_MEMORY);
     pthread_mutex_unlock(&android_app->mutex);
 }
 
@@ -979,7 +1080,7 @@ static void onNativeWindowDestroyed(GameActivity* activity, ANativeWindow* windo
 static void onNativeWindowRedrawNeeded(GameActivity* activity, ANativeWindow* window) {
     (void)window;
     LOGV("NativeWindowRedrawNeeded: %p -- %p", activity, window);
-    android_app_write_cmd(ToApp(activity), APP_CMD_WINDOW_REDRAW_NEEDED);
+    write_coalesced_cmd(ToApp(activity), APP_CMD_WINDOW_REDRAW_NEEDED);
 }
 
 static void onNativeWindowResized(GameActivity* activity, ANativeWindow* window, int32_t width,
@@ -988,7 +1089,7 @@ static void onNativeWindowResized(GameActivity* activity, ANativeWindow* window,
     (void)width;
     (void)height;
     LOGV("NativeWindowResized: %p -- %p ( %d x %d )", activity, window, width, height);
-    android_app_write_cmd(ToApp(activity), APP_CMD_WINDOW_RESIZED);
+    write_coalesced_cmd(ToApp(activity), APP_CMD_WINDOW_RESIZED);
 }
 
 void android_app_set_motion_event_filter(struct android_app* app,
@@ -998,8 +1099,100 @@ void android_app_set_motion_event_filter(struct android_app* app,
     pthread_mutex_unlock(&app->mutex);
 }
 
+static void destroy_motion_event_elem(void* elem) {
+    GameActivityMotionEvent_destroy((GameActivityMotionEvent*)elem);
+}
+
+/*
+ * Reserves a slot in a capped flat input buffer. Grows 2x up to maxSize. When
+ * still full, bulk-evicts the oldest half (count / 2) in one memmove so
+ * UI-thread eviction stays amortized O(1). Logs one warning per android_app
+ * instance via *overflowWarned (guarded by app.mutex), distinguishing realloc
+ * failure from reaching maxSize.
+ */
+static uint64_t reserve_input_slot(void** buf, uint64_t* count, uint64_t* capacity, size_t elemSize,
+                                   uint64_t maxSize, void (*destroyElem)(void*), const char* kind,
+                                   bool* overflowWarned) {
+    bool growFailed = false;
+    if (*count >= *capacity && *capacity < maxSize) {
+        uint64_t newCap = *capacity * 2;
+        if (newCap > maxSize) {
+            newCap = maxSize;
+        }
+        void* grown = realloc(*buf, elemSize * (size_t)newCap);
+        if (grown != NULL) {
+            *buf = grown;
+            *capacity = newCap;
+        } else {
+            growFailed = true;
+        }
+    }
+
+    if (*count >= *capacity) {
+        if (!*overflowWarned) {
+            *overflowWarned = true;
+            if (growFailed) {
+                LOGW("Failed to grow %s event buffer beyond %llu (cap %llu); evicting oldest "
+                     "events while native game thread is busy",
+                     kind, (unsigned long long)*capacity, (unsigned long long)maxSize);
+            } else {
+                LOGW("%s event buffer reached capacity (%llu); evicting oldest events while "
+                     "native game thread is busy",
+                     kind, (unsigned long long)*capacity);
+            }
+        }
+        uint64_t evictCount = *count / 2;
+        if (evictCount == 0) {
+            evictCount = 1;
+        }
+        char* bytes = (char*)(*buf);
+        if (destroyElem != NULL) {
+            for (uint64_t i = 0; i < evictCount; ++i) {
+                destroyElem(bytes + (size_t)i * elemSize);
+            }
+        }
+        uint64_t remaining = *count - evictCount;
+        if (remaining > 0) {
+            memmove(bytes, bytes + (size_t)evictCount * elemSize, elemSize * (size_t)remaining);
+        }
+        *count = remaining;
+    }
+
+    return (*count)++;
+}
+
+/*
+ * Returns true if `curr` can replace `prev` at the tail of a full motion buffer. Both must be
+ * ACTION_MOVE samples, or both ACTION_HOVER_MOVE samples, of the same device, source, button
+ * state and pointers. Any other event must stay in the buffer, or the newest state of another
+ * device, tool or pointer is lost.
+ */
+static bool can_coalesce_motion_events(const GameActivityMotionEvent* prev,
+                                       const GameActivityMotionEvent* curr) {
+    const int32_t prevAction = prev->action & AMOTION_EVENT_ACTION_MASK;
+    const int32_t currAction = curr->action & AMOTION_EVENT_ACTION_MASK;
+    if (prevAction != currAction ||
+        (currAction != AMOTION_EVENT_ACTION_MOVE &&
+         currAction != AMOTION_EVENT_ACTION_HOVER_MOVE)) {
+        return false;
+    }
+    if (prev->deviceId != curr->deviceId || prev->source != curr->source ||
+        prev->buttonState != curr->buttonState || prev->pointerCount != curr->pointerCount ||
+        curr->pointerCount > (uint32_t)GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT) {
+        return false;
+    }
+    for (uint32_t i = 0; i < curr->pointerCount; ++i) {
+        if (prev->pointers[i].id != curr->pointers[i].id ||
+            prev->pointers[i].toolType != curr->pointers[i].toolType) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool onTouchEvent(GameActivity* activity, const GameActivityMotionEvent* event) {
     struct android_app* android_app = ToApp(activity);
+    struct android_app_impl* impl = to_impl(android_app);
     pthread_mutex_lock(&android_app->mutex);
 
     if (android_app->motionEventFilter != NULL && !android_app->motionEventFilter(event)) {
@@ -1010,25 +1203,38 @@ static bool onTouchEvent(GameActivity* activity, const GameActivityMotionEvent* 
     struct android_input_buffer* inputBuffer =
             &android_app->inputBuffers[android_app->currentInputBuffer];
 
-    // Add to the list of active motion events
-    if (inputBuffer->motionEventsCount >= inputBuffer->motionEventsBufferSize) {
-        inputBuffer->motionEventsBufferSize *= 2;
-        inputBuffer->motionEvents =
-                (GameActivityMotionEvent*)realloc(inputBuffer->motionEvents,
-                                                  sizeof(GameActivityMotionEvent) *
-                                                          inputBuffer->motionEventsBufferSize);
-
-        if (inputBuffer->motionEvents == NULL) {
-            LOGE("onTouchEvent: out of memory");
-            abort();
+    bool coalesced = false;
+    if (inputBuffer->motionEventsCount >= inputBuffer->motionEventsBufferSize &&
+        inputBuffer->motionEventsBufferSize >= NATIVE_APP_GLUE_MOTION_EVENTS_MAX_BUF_SIZE &&
+        inputBuffer->motionEventsCount > 0) {
+        GameActivityMotionEvent* last =
+                &inputBuffer->motionEvents[inputBuffer->motionEventsCount - 1];
+        if (can_coalesce_motion_events(last, event)) {
+            if (!impl->motionOverflowWarned) {
+                impl->motionOverflowWarned = true;
+                LOGW("Motion event buffer reached capacity (%llu); coalescing/evicting events "
+                     "while native game thread is busy",
+                     (unsigned long long)inputBuffer->motionEventsBufferSize);
+            }
+            GameActivityMotionEvent_destroy(last);
+            GameActivityMotionEvent_copy(last, event);
+            coalesced = true;
         }
     }
 
-    int new_ix = inputBuffer->motionEventsCount;
-    memcpy(&inputBuffer->motionEvents[new_ix], event, sizeof(GameActivityMotionEvent));
-    ++inputBuffer->motionEventsCount;
+    if (!coalesced) {
+        void* rawBuf = inputBuffer->motionEvents;
+        uint64_t newIdx = reserve_input_slot(&rawBuf, &inputBuffer->motionEventsCount,
+                                             &inputBuffer->motionEventsBufferSize,
+                                             sizeof(GameActivityMotionEvent),
+                                             NATIVE_APP_GLUE_MOTION_EVENTS_MAX_BUF_SIZE,
+                                             destroy_motion_event_elem, "Motion",
+                                             &impl->motionOverflowWarned);
+        inputBuffer->motionEvents = (GameActivityMotionEvent*)rawBuf;
+        GameActivityMotionEvent_copy(&inputBuffer->motionEvents[newIdx], event);
+    }
 
-    android_app_write_cmd(android_app, APP_CMD_TOUCH_EVENT);
+    write_coalesced_cmd_locked(impl, APP_CMD_TOUCH_EVENT);
     pthread_mutex_unlock(&android_app->mutex);
     return true;
 }
@@ -1071,6 +1277,7 @@ void android_app_set_key_event_filter(struct android_app* app, android_key_event
 
 static bool onKey(GameActivity* activity, const GameActivityKeyEvent* event) {
     struct android_app* android_app = ToApp(activity);
+    struct android_app_impl* impl = to_impl(android_app);
     pthread_mutex_lock(&android_app->mutex);
 
     if (android_app->keyEventFilter != NULL && !android_app->keyEventFilter(event)) {
@@ -1081,25 +1288,28 @@ static bool onKey(GameActivity* activity, const GameActivityKeyEvent* event) {
     struct android_input_buffer* inputBuffer =
             &android_app->inputBuffers[android_app->currentInputBuffer];
 
-    // Add to the list of active key down events
-    if (inputBuffer->keyEventsCount >= inputBuffer->keyEventsBufferSize) {
-        inputBuffer->keyEventsBufferSize = inputBuffer->keyEventsBufferSize * 2;
-        inputBuffer->keyEvents =
-                (GameActivityKeyEvent*)realloc(inputBuffer->keyEvents,
-                                               sizeof(GameActivityKeyEvent) *
-                                                       inputBuffer->keyEventsBufferSize);
-
-        if (inputBuffer->keyEvents == NULL) {
-            LOGE("onKey: out of memory");
-            abort();
+    if (event->repeatCount > 0 &&
+        inputBuffer->keyEventsCount >= NATIVE_APP_GLUE_KEY_EVENTS_MAX_BUF_SIZE) {
+        if (!impl->keyOverflowWarned) {
+            impl->keyOverflowWarned = true;
+            LOGW("Key event buffer reached capacity (%llu); dropping repeat events while "
+                 "native game thread is busy",
+                 (unsigned long long)inputBuffer->keyEventsBufferSize);
         }
+        pthread_mutex_unlock(&android_app->mutex);
+        return true;
     }
 
-    int new_ix = inputBuffer->keyEventsCount;
-    memcpy(&inputBuffer->keyEvents[new_ix], event, sizeof(GameActivityKeyEvent));
-    ++inputBuffer->keyEventsCount;
+    void* rawBuf = inputBuffer->keyEvents;
+    uint64_t newIdx =
+            reserve_input_slot(&rawBuf, &inputBuffer->keyEventsCount,
+                               &inputBuffer->keyEventsBufferSize, sizeof(GameActivityKeyEvent),
+                               NATIVE_APP_GLUE_KEY_EVENTS_MAX_BUF_SIZE, NULL, "Key",
+                               &impl->keyOverflowWarned);
+    inputBuffer->keyEvents = (GameActivityKeyEvent*)rawBuf;
+    memcpy(&inputBuffer->keyEvents[newIdx], event, sizeof(GameActivityKeyEvent));
 
-    android_app_write_cmd(android_app, APP_CMD_KEY_EVENT);
+    write_coalesced_cmd_locked(impl, APP_CMD_KEY_EVENT);
     pthread_mutex_unlock(&android_app->mutex);
     return true;
 }
@@ -1119,7 +1329,7 @@ static void onTextInputEvent(GameActivity* activity, const GameTextInputState* s
 
 static void onWindowInsetsChanged(GameActivity* activity) {
     LOGV("WindowInsetsChanged: %p", activity);
-    android_app_write_cmd(ToApp(activity), APP_CMD_WINDOW_INSETS_CHANGED);
+    write_coalesced_cmd(ToApp(activity), APP_CMD_WINDOW_INSETS_CHANGED);
 }
 
 static void onContentRectChanged(GameActivity* activity, const ARect* rect) {
@@ -1130,8 +1340,7 @@ static void onContentRectChanged(GameActivity* activity, const ARect* rect) {
 
     pthread_mutex_lock(&android_app->mutex);
     android_app->contentRect = *rect;
-
-    android_app_write_cmd(android_app, APP_CMD_CONTENT_RECT_CHANGED);
+    write_coalesced_cmd_locked(to_impl(android_app), APP_CMD_CONTENT_RECT_CHANGED);
     pthread_mutex_unlock(&android_app->mutex);
 }
 
@@ -1142,8 +1351,7 @@ static void onSoftwareKeyboardVisibilityChanged(GameActivity* activity, bool vis
 
     pthread_mutex_lock(&android_app->mutex);
     android_app->softwareKeyboardVisible = visible;
-
-    android_app_write_cmd(android_app, APP_CMD_SOFTWARE_KB_VIS_CHANGED);
+    write_coalesced_cmd_locked(to_impl(android_app), APP_CMD_SOFTWARE_KB_VIS_CHANGED);
     pthread_mutex_unlock(&android_app->mutex);
 }
 

@@ -22,12 +22,17 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import androidx.lifecycle.Lifecycle;
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.google.androidgamesdk.gametextinput.State;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.After;
 import org.junit.Before;
@@ -71,6 +76,52 @@ public class GameActivityAnrTest {
     // background and foreground round trips.
     private static final int MULTI_TRANSITION_STALL_DURATION_MS = 10_000;
 
+    // Maximum acceptable UI-thread duration to enqueue a touch or mixed pointer/hover burst when
+    // pipe writes are non-blocking, edge-coalesced, and bulk-half evicted at cap. Matches
+    // MAX_LIFECYCLE_UI_BLOCK_BUDGET_MS to tolerate slow emulators and coverage builds while staying
+    // well below the 5,000 ms ANR limit.
+    private static final long MAX_TOUCH_BURST_UI_BLOCK_BUDGET_MS = 3_500L;
+
+    // Exceeds Linux's default 65,536-byte pipe buffer (16 pages * 4,096 bytes at 1 byte per
+    // APP_CMD_TOUCH_EVENT) to deterministically saturate blocking command pipes.
+    private static final int TOUCH_BURST_EVENT_COUNT = 72_000;
+
+    // 8x the 1,024-event motion buffer cap: forces repeated HOVER_MOVE coalescing and non-MOVE
+    // bulk-half evictions (which would copy ~11+ GB synchronously under per-event O(N) shifting).
+    private static final int MIXED_BURST_EVENT_COUNT = 8_192;
+    private static final long MOTION_EVENT_BUFFER_CAP = 1_024L;
+
+    // 1.5x the 256-event key buffer cap: the 257th event evicts 128 oldest keys and the remaining
+    // 127 events fill the buffer back to 256.
+    private static final int KEY_BURST_EVENT_COUNT = 384;
+    private static final long KEY_EVENT_BUFFER_CAP = 256L;
+
+    // Auto-repeat key-down events sent after filling the key buffer to its 256-entry cap.
+    private static final int KEY_REPEAT_BURST_OVERFLOW_COUNT = 128;
+
+    // 2 MiB upper bound on uncoalesced pipe writes. Exceeds Linux pipe buffers across 4 KiB
+    // (64 KiB), 16 KiB (256 KiB), and 64 KiB (1 MiB) page sizes.
+    private static final int MAX_PIPE_SATURATION_WRITES = 2 * 1024 * 1024;
+
+    // Events that the mixed burst leaves in the buffer. Without coalescing, the 8,192 events end
+    // at the cap after 14 evictions of 512 events. In the 5-event cycle, a HOVER_MOVE follows a
+    // HOVER_MOVE at a full buffer 7 times (zero-based indexes 1,024, 2,049, 3,074, 4,099, 5,124,
+    // 6,149 and 7,174). Each of them replaces the tail, so the buffer ends 7 events below the cap.
+    private static final long MIXED_BURST_DRAINED_EVENT_COUNT = 1_017L;
+
+    // Pairs of events from two streams that follow the buffer fill. Four pairs put more than one
+    // event of each stream behind the point where the buffer reaches its cap.
+    private static final int INTERLEAVED_MOVE_PAIR_COUNT = 4;
+
+    // Events with history that stay below the buffer cap, so that all of them survive.
+    private static final int HISTORY_EVENT_COUNT_BELOW_CAP = 8;
+
+    // 1.5 times the buffer cap of events that cannot coalesce: the buffer fills, evicts its
+    // oldest 512 events once and fills again.
+    private static final int HISTORY_EVENT_COUNT_WITH_EVICTION = 1_536;
+
+    // Events that repeat the action of the buffer tail at the cap: each of them replaces the tail.
+    private static final int HISTORY_EVENT_COUNT_COALESCED = 3;
     // Idle paused duration (> 2,000 ms shared background wait budget) simulating a translucent
     // dialog, PiP, or split-screen state before surfaceDestroyed and onSaveInstanceState arrive.
     private static final long IDLE_PAUSE_DURATION_MS = 2_500L;
@@ -755,6 +806,356 @@ public class GameActivityAnrTest {
                     TestGameActivity.waitForNativeWindowReady(NATIVE_READY_TIMEOUT_MS));
             assertTrue("Expected the native thread to hold the recovery surface",
                     TestGameActivity.hasNativeWindow());
+        }
+        assertTrue("Native thread did not exit after scenario close",
+                TestGameActivity.waitForNativeMainExit(NATIVE_DESTROY_EXIT_TIMEOUT_MS));
+    }
+
+    @Test
+    public void touchBurst_whenNativeThreadStalled_doesNotBlockUiThreadOnPipeWrite()
+            throws InterruptedException {
+        runInputBurstUnderStall(TOUCH_BURST_EVENT_COUNT, false, MOTION_EVENT_BUFFER_CAP);
+    }
+
+    @Test
+    public void mixedPointerAndHoverBurst_atInputCap_doesNotBlockUiThread()
+            throws InterruptedException {
+        runInputBurstUnderStall(MIXED_BURST_EVENT_COUNT, true, MIXED_BURST_DRAINED_EVENT_COUNT);
+    }
+
+    @Test
+    public void keyBurst_atInputCap_evictsOldestHalfAndKeepsNewest() {
+        try (ActivityScenario<TestGameActivity> scenario =
+                        ActivityScenario.launch(TestGameActivity.class)) {
+            assertTrue("Native game thread did not reach resumed window-ready state",
+                    TestGameActivity.waitForNativeWindowReady(NATIVE_READY_TIMEOUT_MS));
+            final AtomicReference<TestGameActivity> activityRef = new AtomicReference<>();
+            scenario.onActivity(activityRef::set);
+            final TestGameActivity activity = activityRef.get();
+
+            final AtomicInteger acceptedCount = new AtomicInteger(0);
+            runOnUiThreadDuringNativeStall(() -> {
+                acceptedCount.set(activity.dispatchKeyBurstOnUiThread(KEY_BURST_EVENT_COUNT));
+            });
+
+            assertEquals("Expected all key events to pass the key filter", KEY_BURST_EVENT_COUNT,
+                    acceptedCount.get());
+            assertEquals("Expected key buffer to drain at cap after bulk-half eviction",
+                    KEY_EVENT_BUFFER_CAP, TestGameActivity.getDrainedKeyEventCount());
+            assertEquals("Expected newest key event to survive eviction", KeyEvent.KEYCODE_Z,
+                    TestGameActivity.getLastKeyCode());
+        }
+        assertTrue("Native thread did not exit after scenario close",
+                TestGameActivity.waitForNativeMainExit(NATIVE_DESTROY_EXIT_TIMEOUT_MS));
+    }
+
+    @Test
+    public void keyRepeats_atInputCap_areDroppedWithoutEvictingEarlierKeyTransitions() {
+        try (ActivityScenario<TestGameActivity> scenario =
+                        ActivityScenario.launch(TestGameActivity.class)) {
+            assertTrue("Native game thread did not reach resumed window-ready state",
+                    TestGameActivity.waitForNativeWindowReady(NATIVE_READY_TIMEOUT_MS));
+            final AtomicReference<TestGameActivity> activityRef = new AtomicReference<>();
+            scenario.onActivity(activityRef::set);
+            final TestGameActivity activity = activityRef.get();
+
+            final int nonRepeatFillCount = (int) KEY_EVENT_BUFFER_CAP - 1;
+            final int totalDispatched = 1 + nonRepeatFillCount + KEY_REPEAT_BURST_OVERFLOW_COUNT;
+            final AtomicInteger acceptedCount = new AtomicInteger(0);
+            runOnUiThreadDuringNativeStall(() -> {
+                acceptedCount.set(activity.dispatchKeyTransitionAndRepeatBurstOnUiThread(
+                        nonRepeatFillCount, KEY_REPEAT_BURST_OVERFLOW_COUNT));
+            });
+
+            assertEquals("Expected all key callbacks to return true", totalDispatched,
+                    acceptedCount.get());
+            assertEquals("Expected key buffer to stay at cap without evicting transitions",
+                    KEY_EVENT_BUFFER_CAP, TestGameActivity.getDrainedKeyEventCount());
+            assertEquals("Expected slot 0 key-up transition to survive auto-repeat burst",
+                    KeyEvent.KEYCODE_A, TestGameActivity.getFirstDrainedKeyCode());
+            assertEquals("Expected auto-repeat events to be dropped at cap", KeyEvent.KEYCODE_B,
+                    TestGameActivity.getLastKeyCode());
+        }
+        assertTrue("Native thread did not exit after scenario close",
+                TestGameActivity.waitForNativeMainExit(NATIVE_DESTROY_EXIT_TIMEOUT_MS));
+    }
+
+    @Test
+    public void commandPipeSaturation_returnsFalseWithoutBlockingUiThread()
+            throws InterruptedException {
+        try (ActivityScenario<TestGameActivity> scenario =
+                        ActivityScenario.launch(TestGameActivity.class)) {
+            assertTrue("Native game thread did not reach resumed window-ready state",
+                    TestGameActivity.waitForNativeWindowReady(NATIVE_READY_TIMEOUT_MS));
+            final AtomicReference<TestGameActivity> activityRef = new AtomicReference<>();
+            scenario.onActivity(activityRef::set);
+            final TestGameActivity activity = activityRef.get();
+
+            assertTrue("Native game thread did not enter simulated heavy frame stall",
+                    TestGameActivity.startNativeLoopStall(
+                            NATIVE_GAME_LOOP_STALL_DURATION_MS, NATIVE_STALL_START_TIMEOUT_MS));
+            final AtomicInteger writtenBeforeFull = new AtomicInteger(-1);
+            final long blockedMs;
+            final boolean watchdogTriggered;
+            try {
+                TestGameActivity.resetUiBlockMetrics();
+                UiStallWatchdog watchdog = new UiStallWatchdog(WATCHDOG_ANR_PROOF_UNBLOCK_MS);
+                watchdog.start();
+                try {
+                    InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                        writtenBeforeFull.set(
+                                activity.saturateCommandPipeOnUiThread(MAX_PIPE_SATURATION_WRITES));
+                    });
+                } finally {
+                    watchdog.stopAndJoin();
+                }
+                blockedMs = TestGameActivity.getCurrentTotalUiBlockedMs();
+                watchdogTriggered = watchdog.wasTriggered();
+            } finally {
+                TestGameActivity.abortNativeStall();
+            }
+
+            // Wait for the native thread to drain all written bytes before teardown writes
+            // APP_CMD_DESTROY.
+            assertTrue("Native stall and saturated command pipe did not drain cleanly",
+                    TestGameActivity.waitForNativeStallCompletion(
+                            NATIVE_STALL_COMPLETION_TIMEOUT_MS));
+
+            assertTrue("Expected android_app_write_cmd to return false once pipe filled (result="
+                            + writtenBeforeFull.get() + ")",
+                    writtenBeforeFull.get() > 0);
+            assertTrue("UI thread blocked saturating command pipe for " + blockedMs
+                            + " ms (budget < " + MAX_TOUCH_BURST_UI_BLOCK_BUDGET_MS
+                            + " ms, ANR threshold " + ANDROID_INPUT_DISPATCH_ANR_TIMEOUT_MS
+                            + " ms, watchdogUnblocked=" + watchdogTriggered + ")",
+                    blockedMs < MAX_TOUCH_BURST_UI_BLOCK_BUDGET_MS && !watchdogTriggered);
+        }
+        assertTrue("Native thread did not exit after scenario close",
+                TestGameActivity.waitForNativeMainExit(NATIVE_DESTROY_EXIT_TIMEOUT_MS));
+    }
+
+    @Test
+    public void surfaceRecreatedDuringNativeStall_deliversResizeAndRedrawForNewSurface()
+            throws InterruptedException {
+        try (ActivityScenario<TestGameActivity> scenario =
+                        ActivityScenario.launch(TestGameActivity.class)) {
+            assertTrue("Native game thread did not reach resumed window-ready state",
+                    TestGameActivity.waitForNativeWindowReady(NATIVE_READY_TIMEOUT_MS));
+            final AtomicReference<TestGameActivity> activityRef = new AtomicReference<>();
+            scenario.onActivity(activityRef::set);
+            final TestGameActivity activity = activityRef.get();
+
+            assertTrue("Native game thread did not enter simulated heavy frame stall",
+                    TestGameActivity.startNativeLoopStall(
+                            NATIVE_GAME_LOOP_STALL_DURATION_MS, NATIVE_STALL_START_TIMEOUT_MS));
+            try {
+                // The native thread holds the first surface. A resize and a redraw command for
+                // that surface stay unread.
+                assertTrue("The platform did not report the resize of the first surface",
+                        activity.showSurfaceWithBufferDivisorOnUiThread(
+                                2, ANDROID_INPUT_DISPATCH_ANR_TIMEOUT_MS));
+                // This destroy waits for the stalled thread until the 2,000 ms budget ends.
+                long destroyBlockedMs = activity.setSurfaceViewVisibleOnUiThread(
+                        false, ANDROID_INPUT_DISPATCH_ANR_TIMEOUT_MS);
+                assertTrue("Destroy of the first surface did not return", destroyBlockedMs >= 0);
+                assertTrue("The platform did not report the second surface",
+                        activity.showSurfaceWithBufferDivisorOnUiThread(
+                                4, ANDROID_INPUT_DISPATCH_ANR_TIMEOUT_MS));
+            } finally {
+                TestGameActivity.abortNativeStall();
+            }
+            assertTrue("Native stall and post-stall commands did not finish cleanly",
+                    TestGameActivity.waitForNativeStallCompletion(
+                            NATIVE_STALL_COMPLETION_TIMEOUT_MS));
+
+            TestGameActivity.WindowCommandCounts counts = TestGameActivity.getWindowCommandCounts();
+            assertEquals("Expected APP_CMD_TERM_WINDOW for the first surface: " + counts, 1,
+                    counts.term);
+            assertEquals("Expected APP_CMD_INIT_WINDOW for the second surface: " + counts, 1,
+                    counts.init);
+            assertEquals("Expected no init, resize or redraw command without a window: " + counts,
+                    0, counts.withNullWindow);
+            assertTrue("Expected the resize and redraw commands of the first surface before the"
+                            + " init of the second surface: " + counts,
+                    counts.resized > counts.resizedSinceInit
+                            && counts.redrawNeeded > counts.redrawNeededSinceInit);
+            assertTrue("Expected resize and redraw commands after the init of the second surface: "
+                            + counts,
+                    counts.resizedSinceInit >= 1 && counts.redrawNeededSinceInit >= 1);
+        }
+        assertTrue("Native thread did not exit after scenario close",
+                TestGameActivity.waitForNativeMainExit(NATIVE_DESTROY_EXIT_TIMEOUT_MS));
+    }
+
+    @Test
+    public void interleavedMovesAtInputCap_keepNewestSampleOfEachStream() {
+        try (ActivityScenario<TestGameActivity> scenario =
+                        ActivityScenario.launch(TestGameActivity.class)) {
+            assertTrue("Native game thread did not reach resumed window-ready state",
+                    TestGameActivity.waitForNativeWindowReady(NATIVE_READY_TIMEOUT_MS));
+            final AtomicReference<TestGameActivity> activityRef = new AtomicReference<>();
+            scenario.onActivity(activityRef::set);
+            final TestGameActivity activity = activityRef.get();
+
+            final TestGameActivity.MoveStream stream =
+                    new TestGameActivity.MoveStream(1, InputDevice.SOURCE_TOUCHSCREEN, 0, 0);
+            assertNewestSampleOfBothStreamsKept(activity, "device", stream,
+                    new TestGameActivity.MoveStream(2, InputDevice.SOURCE_TOUCHSCREEN, 0, 0));
+            // default_motion_filter tests (source & SOURCE_TOUCHSCREEN) != 0, which matches
+            // SOURCE_STYLUS via shared SOURCE_CLASS_POINTER (0x0002).
+            assertNewestSampleOfBothStreamsKept(activity, "source", stream,
+                    new TestGameActivity.MoveStream(1, InputDevice.SOURCE_STYLUS, 0, 0));
+            assertNewestSampleOfBothStreamsKept(activity, "button state", stream,
+                    new TestGameActivity.MoveStream(1, InputDevice.SOURCE_TOUCHSCREEN,
+                            MotionEvent.BUTTON_STYLUS_PRIMARY, 0));
+            assertNewestSampleOfBothStreamsKept(activity, "pointer id", stream,
+                    new TestGameActivity.MoveStream(1, InputDevice.SOURCE_TOUCHSCREEN, 0, 1));
+            assertNewestSampleOfBothStreamsKept(activity, "tool type",
+                    new TestGameActivity.MoveStream(
+                            1, InputDevice.SOURCE_STYLUS, 0, 0, MotionEvent.TOOL_TYPE_STYLUS),
+                    new TestGameActivity.MoveStream(
+                            1, InputDevice.SOURCE_STYLUS, 0, 0, MotionEvent.TOOL_TYPE_ERASER));
+        }
+        assertTrue("Native thread did not exit after scenario close",
+                TestGameActivity.waitForNativeMainExit(NATIVE_DESTROY_EXIT_TIMEOUT_MS));
+    }
+
+    @Test
+    public void movesWithHistory_bufferedDuringNativeStall_keepTheirHistory() {
+        try (ActivityScenario<TestGameActivity> scenario =
+                        ActivityScenario.launch(TestGameActivity.class)) {
+            assertTrue("Native game thread did not reach resumed window-ready state",
+                    TestGameActivity.waitForNativeWindowReady(NATIVE_READY_TIMEOUT_MS));
+            final AtomicReference<TestGameActivity> activityRef = new AtomicReference<>();
+            scenario.onActivity(activityRef::set);
+            final TestGameActivity activity = activityRef.get();
+
+            // Below the cap, the glue copies each event into the buffer and keeps it.
+            runOnUiThreadDuringNativeStall(() -> {
+                activity.dispatchMovesWithHistoryOnUiThread(HISTORY_EVENT_COUNT_BELOW_CAP, 0);
+            });
+            assertDrainedHistory("below the cap", HISTORY_EVENT_COUNT_BELOW_CAP, 0,
+                    HISTORY_EVENT_COUNT_BELOW_CAP - 1);
+
+            // At the cap, the glue evicts the oldest events with their history, and each of the
+            // last events replaces the buffer tail.
+            runOnUiThreadDuringNativeStall(() -> {
+                activity.dispatchMovesWithHistoryOnUiThread(
+                        HISTORY_EVENT_COUNT_WITH_EVICTION, HISTORY_EVENT_COUNT_COALESCED);
+            });
+            assertDrainedHistory("at the cap", MOTION_EVENT_BUFFER_CAP,
+                    HISTORY_EVENT_COUNT_WITH_EVICTION - MOTION_EVENT_BUFFER_CAP,
+                    HISTORY_EVENT_COUNT_WITH_EVICTION + HISTORY_EVENT_COUNT_COALESCED - 1);
+        }
+        assertTrue("Native thread did not exit after scenario close",
+                TestGameActivity.waitForNativeMainExit(NATIVE_DESTROY_EXIT_TIMEOUT_MS));
+    }
+
+    /** Runs action on the UI thread during a native stall, then lets the native thread drain. */
+    private static void runOnUiThreadDuringNativeStall(Runnable action) {
+        assertTrue("Native game thread did not enter simulated heavy frame stall",
+                TestGameActivity.startNativeLoopStall(
+                        NATIVE_GAME_LOOP_STALL_DURATION_MS, NATIVE_STALL_START_TIMEOUT_MS));
+        try {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(action);
+        } finally {
+            TestGameActivity.abortNativeStall();
+        }
+        assertTrue("Native stall and post-stall input buffer drain did not finish cleanly",
+                TestGameActivity.waitForNativeStallCompletion(NATIVE_STALL_COMPLETION_TIMEOUT_MS));
+    }
+
+    /**
+     * Fills the motion buffer to its cap with moves of streamA during a native stall, then
+     * interleaves moves of both streams, and checks that the native thread drains the newest
+     * sample of each stream.
+     */
+    private static void assertNewestSampleOfBothStreamsKept(TestGameActivity activity,
+            String difference, TestGameActivity.MoveStream streamA,
+            TestGameActivity.MoveStream streamB) {
+        runOnUiThreadDuringNativeStall(() -> {
+            activity.dispatchInterleavedMoveStreamsOnUiThread(
+                    streamA, streamB, (int) MOTION_EVENT_BUFFER_CAP, INTERLEAVED_MOVE_PAIR_COUNT);
+        });
+
+        // The X coordinate of an event is its position in the dispatched sequence. The last pair
+        // holds the newest event of each stream.
+        float newestOfStreamB = MOTION_EVENT_BUFFER_CAP + 2 * INTERLEAVED_MOVE_PAIR_COUNT - 1;
+        float newestOfStreamA = newestOfStreamB - 1;
+        assertEquals("Newest sample of the first stream (the streams differ in " + difference + ")",
+                newestOfStreamA, TestGameActivity.getNewestDrainedMotionX(0), 0.0f);
+        assertEquals(
+                "Newest sample of the second stream (the streams differ in " + difference + ")",
+                newestOfStreamB, TestGameActivity.getNewestDrainedMotionX(1), 0.0f);
+    }
+
+    /** Checks what the native thread found in the events that it drained after the stall. */
+    private static void assertDrainedHistory(String phase, long expectedEventCount,
+            long expectedFirstSequence, long expectedLastSequence) {
+        TestGameActivity.MotionHistoryReport report = TestGameActivity.getMotionHistoryReport();
+        assertEquals("Drained motion events " + phase, expectedEventCount,
+                TestGameActivity.getDrainedMotionEventCount());
+        assertEquals("Events with intact history " + phase + ": " + report, expectedEventCount,
+                report.matching);
+        assertEquals("Events with damaged history " + phase + ": " + report, 0, report.mismatching);
+        assertEquals("Oldest drained event " + phase + ": " + report, expectedFirstSequence,
+                report.firstSequence);
+        assertEquals("Newest drained event " + phase + ": " + report, expectedLastSequence,
+                report.lastSequence);
+    }
+
+    private void runInputBurstUnderStall(int eventCount, boolean mixedPointerAndHover,
+            long expectedDrainedCount) throws InterruptedException {
+        try (ActivityScenario<TestGameActivity> scenario =
+                        ActivityScenario.launch(TestGameActivity.class)) {
+            assertTrue("Native game thread did not reach resumed window-ready state",
+                    TestGameActivity.waitForNativeWindowReady(NATIVE_READY_TIMEOUT_MS));
+
+            final AtomicReference<TestGameActivity> activityRef = new AtomicReference<>();
+            scenario.onActivity(activityRef::set);
+
+            assertTrue("Native game thread did not enter simulated heavy frame stall",
+                    TestGameActivity.startNativeLoopStall(
+                            NATIVE_GAME_LOOP_STALL_DURATION_MS, NATIVE_STALL_START_TIMEOUT_MS));
+            try {
+                TestGameActivity.resetUiBlockMetrics();
+                final AtomicLong burstBlockedMs = new AtomicLong(0L);
+                UiStallWatchdog watchdog = new UiStallWatchdog(WATCHDOG_ANR_PROOF_UNBLOCK_MS);
+                watchdog.start();
+                try {
+                    InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                        TestGameActivity activity = activityRef.get();
+                        long elapsedMs = mixedPointerAndHover
+                                ? activity.dispatchMixedPointerAndHoverBurstOnUiThread(eventCount)
+                                : activity.dispatchTouchBurstOnUiThread(eventCount);
+                        burstBlockedMs.set(elapsedMs);
+                    });
+                } finally {
+                    watchdog.stopAndJoin();
+                }
+
+                long blockedMs = burstBlockedMs.get();
+
+                // Wait off the UI thread for the remaining native stall and subsequent input buffer
+                // swap/cleanup to complete naturally without crashing.
+                assertTrue("Native stall and post-stall input buffer drain did not finish cleanly",
+                        TestGameActivity.waitForNativeStallCompletion(
+                                NATIVE_STALL_COMPLETION_TIMEOUT_MS));
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+
+                assertTrue("UI thread blocked during " + eventCount
+                                + "-event burst (mixed=" + mixedPointerAndHover + ") for "
+                                + blockedMs + " ms (budget < " + MAX_TOUCH_BURST_UI_BLOCK_BUDGET_MS
+                                + " ms, ANR threshold " + ANDROID_INPUT_DISPATCH_ANR_TIMEOUT_MS
+                                + " ms, watchdogUnblocked=" + watchdog.wasTriggered() + ")",
+                        blockedMs < MAX_TOUCH_BURST_UI_BLOCK_BUDGET_MS && !watchdog.wasTriggered());
+
+                assertEquals("Motion events drained after the native stall (mixed="
+                                + mixedPointerAndHover + ")",
+                        expectedDrainedCount, TestGameActivity.getDrainedMotionEventCount());
+            } finally {
+                TestGameActivity.abortNativeStall();
+            }
         }
         assertTrue("Native thread did not exit after scenario close",
                 TestGameActivity.waitForNativeMainExit(NATIVE_DESTROY_EXIT_TIMEOUT_MS));

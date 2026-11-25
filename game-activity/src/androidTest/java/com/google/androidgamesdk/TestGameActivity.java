@@ -20,6 +20,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.View;
 import androidx.annotation.Keep;
@@ -32,6 +35,16 @@ import java.util.concurrent.atomic.AtomicReference;
 public class TestGameActivity extends GameActivity {
     // Matches GameActivity.KEY_NATIVE_SAVED_STATE so tests can inspect the serialized native state.
     private static final String KEY_NATIVE_SAVED_STATE = "android:native_state";
+    // Synthetic touch coordinates well within the activity surface bounds.
+    private static final float TOUCH_COORDINATE_PX = 100.0f;
+    private static final float SECONDARY_TOUCH_OFFSET_PX = 50.0f;
+
+    // Pattern of the events that dispatchMovesWithHistoryOnUiThread sends. The values match the
+    // kMotionHistory constants in gameactivity_test.cpp, which checks the pattern.
+    private static final int MOTION_HISTORY_SIZE = 2;
+    private static final int MOTION_HISTORY_SEQUENCE_STRIDE = 4;
+    private static final float MOTION_HISTORY_Y_OFFSET = 0.5f;
+    private static final long MOTION_HISTORY_BASE_TIME_MS = 1_000_000L;
 
     private static volatile TestGameActivity sLastCreatedInstance;
 
@@ -94,9 +107,9 @@ public class TestGameActivity extends GameActivity {
     public static native boolean hasNativeWindow();
 
     /**
-     * Resets stall and window-command counters, requests a native-loop stall of durationMs, wakes
-     * the looper, and waits up to startTimeoutMs for the stall to start. Returns false if no native
-     * app is active or the start wait times out.
+     * Resets stall, window-command, and drained-motion counters, requests a native-loop stall of
+     * durationMs, wakes the looper, and waits up to startTimeoutMs for the stall to start. Returns
+     * false if no native app is active or the start wait times out.
      */
     public static native boolean startNativeLoopStall(int durationMs, int startTimeoutMs);
 
@@ -158,6 +171,93 @@ public class TestGameActivity extends GameActivity {
     }
 
     private static native int[] nativeGetWindowCommandCounts();
+
+    /**
+     * Returns the total number of motion events drained by the native thread since the last
+     * startNativeLoopStall or resetNativeTestState.
+     */
+    public static native long getDrainedMotionEventCount();
+
+    /**
+     * Returns the total number of key events drained by the native thread since the last
+     * startNativeLoopStall or resetNativeTestState.
+     */
+    public static native long getDrainedKeyEventCount();
+
+    /**
+     * Returns the first key code drained by the native thread since the last startNativeLoopStall
+     * or resetNativeTestState, or -1.
+     */
+    public static native int getFirstDrainedKeyCode();
+
+    private static native int nativeWriteCustomCommandsUntilPipeFull(int maxWrites);
+
+    /**
+     * Returns the X coordinate of the newest drained motion event of a stream, or -1 if there is
+     * none. The events of stream n are the events without history whose Y coordinate is n.
+     */
+    public static native float getNewestDrainedMotionX(int stream);
+
+    /**
+     * Motion-event history checks recorded by the native thread since the last
+     * startNativeLoopStall or resetNativeTestState.
+     */
+    public static final class MotionHistoryReport {
+        /** Events whose history matches the pattern of dispatchMovesWithHistoryOnUiThread. */
+        public final long matching;
+        /** Events with history that does not match the pattern. */
+        public final long mismatching;
+        /** Sequence numbers of the oldest and the newest matching event, or -1. */
+        public final long firstSequence;
+        public final long lastSequence;
+
+        // The order of the values matches nativeGetMotionHistoryReport in gameactivity_test.cpp.
+        MotionHistoryReport(long[] values) {
+            matching = values[0];
+            mismatching = values[1];
+            firstSequence = values[2];
+            lastSequence = values[3];
+        }
+
+        @Override
+        public String toString() {
+            return "matching=" + matching + " mismatching=" + mismatching
+                    + " firstSequence=" + firstSequence + " lastSequence=" + lastSequence;
+        }
+    }
+
+    /**
+     * Returns a snapshot of motion-event history checks recorded by the native thread since the
+     * last startNativeLoopStall or resetNativeTestState.
+     */
+    public static MotionHistoryReport getMotionHistoryReport() {
+        return new MotionHistoryReport(nativeGetMotionHistoryReport());
+    }
+
+    private static native long[] nativeGetMotionHistoryReport();
+
+    /** The fields that tell the ACTION_MOVE events of one input stream from those of another. */
+    public static final class MoveStream {
+        final int deviceId;
+        final int source;
+        final int buttonState;
+        final int pointerId;
+        final int toolType;
+
+        /** Creates a MoveStream with TOOL_TYPE_FINGER as the pointer tool type. */
+        public MoveStream(int deviceId, int source, int buttonState, int pointerId) {
+            this(deviceId, source, buttonState, pointerId, MotionEvent.TOOL_TYPE_FINGER);
+        }
+
+        /** Creates a MoveStream with an explicit pointer tool type. */
+        public MoveStream(int deviceId, int source, int buttonState, int pointerId, int toolType) {
+            this.deviceId = deviceId;
+            this.source = source;
+            this.buttonState = buttonState;
+            this.pointerId = pointerId;
+            this.toolType = toolType;
+        }
+    }
 
     public static native void configureDestroySyncUiWork(boolean enabled, int latchTimeoutMs);
 
@@ -370,6 +470,202 @@ public class TestGameActivity extends GameActivity {
             }
         }
         return true;
+    }
+
+    /**
+     * Dispatches a burst of touchscreen ACTION_MOVE MotionEvents directly through GameActivity's
+     * UI-thread input path and returns the elapsed UI-thread wall-clock time in milliseconds.
+     */
+    public long dispatchTouchBurstOnUiThread(int eventCount) {
+        long downTimeMs = SystemClock.uptimeMillis();
+        MotionEvent motionEvent = MotionEvent.obtain(downTimeMs, downTimeMs,
+                MotionEvent.ACTION_MOVE, TOUCH_COORDINATE_PX, TOUCH_COORDINATE_PX, 0);
+        motionEvent.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        try {
+            return dispatchMotionBurstOnUiThread(new MotionEvent[] {motionEvent}, eventCount);
+        } finally {
+            motionEvent.recycle();
+        }
+    }
+
+    /**
+     * Dispatches a mixed burst of multi-touch POINTER_DOWN/POINTER_UP and mouse HOVER_MOVE events
+     * at/above the motion buffer cap to exercise both HOVER_MOVE tail-coalescing and bulk-half
+     * eviction on the UI thread. The cycle has 5 events: a cycle of 4 stays in phase with the
+     * 1,024-event cap and the 512-event eviction, and then no HOVER_MOVE finds a full buffer.
+     */
+    public long dispatchMixedPointerAndHoverBurstOnUiThread(int eventCount) {
+        long downTimeMs = SystemClock.uptimeMillis();
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[2];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[2];
+        for (int p = 0; p < 2; p++) {
+            props[p] = new MotionEvent.PointerProperties();
+            props[p].id = p;
+            props[p].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[p] = new MotionEvent.PointerCoords();
+            coords[p].x = TOUCH_COORDINATE_PX + p * SECONDARY_TOUCH_OFFSET_PX;
+            coords[p].y = TOUCH_COORDINATE_PX + p * SECONDARY_TOUCH_OFFSET_PX;
+            coords[p].pressure = 1.0f;
+            coords[p].size = 1.0f;
+        }
+        MotionEvent pointerDown = MotionEvent.obtain(downTimeMs, downTimeMs,
+                MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2,
+                props, coords, 0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        MotionEvent pointerUp = MotionEvent.obtain(downTimeMs, downTimeMs,
+                MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2,
+                props, coords, 0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        MotionEvent hoverMove = MotionEvent.obtain(downTimeMs, downTimeMs,
+                MotionEvent.ACTION_HOVER_MOVE, TOUCH_COORDINATE_PX, TOUCH_COORDINATE_PX, 0);
+        // default_motion_filter tests (source & SOURCE_TOUCHSCREEN) != 0, which matches
+        // SOURCE_MOUSE via shared SOURCE_CLASS_POINTER (0x0002).
+        hoverMove.setSource(InputDevice.SOURCE_MOUSE);
+        try {
+            return dispatchMotionBurstOnUiThread(
+                    new MotionEvent[] {pointerDown, pointerUp, hoverMove, hoverMove, hoverMove},
+                    eventCount);
+        } finally {
+            pointerDown.recycle();
+            pointerUp.recycle();
+            hoverMove.recycle();
+        }
+    }
+
+    /**
+     * Dispatches fillCount ACTION_MOVE events of stream A and then pairCount pairs of one event
+     * of stream A and one event of stream B. Call on the UI thread. The X coordinate of an event
+     * is its position in the whole sequence and the Y coordinate is 0 for stream A and 1 for
+     * stream B, so that getNewestDrainedMotionX can report the newest sample of each stream.
+     */
+    public void dispatchInterleavedMoveStreamsOnUiThread(
+            MoveStream streamA, MoveStream streamB, int fillCount, int pairCount) {
+        int position = 0;
+        for (int i = 0; i < fillCount; i++) {
+            dispatchMove(streamA, position++, 0.0f);
+        }
+        for (int i = 0; i < pairCount; i++) {
+            dispatchMove(streamA, position++, 0.0f);
+            dispatchMove(streamB, position++, 1.0f);
+        }
+    }
+
+    private void dispatchMove(MoveStream stream, float x, float y) {
+        MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
+        props[0].id = stream.pointerId;
+        props[0].toolType = stream.toolType;
+        MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = 1.0f;
+        coords[0].size = 1.0f;
+        long nowMs = SystemClock.uptimeMillis();
+        MotionEvent event = MotionEvent.obtain(nowMs, nowMs, MotionEvent.ACTION_MOVE, 1, props,
+                coords, 0, stream.buttonState, 1.0f, 1.0f, stream.deviceId, 0, stream.source, 0);
+        try {
+            processMotionEvent(event);
+        } finally {
+            event.recycle();
+        }
+    }
+
+    /**
+     * Dispatches motion events that each carry MOTION_HISTORY_SIZE historical samples. Call on
+     * the UI thread. Sample k of event i has x = i * MOTION_HISTORY_SEQUENCE_STRIDE + k,
+     * y = x + MOTION_HISTORY_Y_OFFSET and event time MOTION_HISTORY_BASE_TIME_MS + x. The first
+     * alternatingCount events alternate between ACTION_MOVE and ACTION_HOVER_MOVE, so that the
+     * glue cannot coalesce them. The next repeatedCount events repeat the action of the event
+     * before them, so that the glue coalesces them when the buffer is full.
+     */
+    public void dispatchMovesWithHistoryOnUiThread(int alternatingCount, int repeatedCount) {
+        int action = MotionEvent.ACTION_HOVER_MOVE;
+        for (int i = 0; i < alternatingCount + repeatedCount; i++) {
+            if (i < alternatingCount) {
+                action = (i % 2 == 0) ? MotionEvent.ACTION_MOVE : MotionEvent.ACTION_HOVER_MOVE;
+            }
+            long firstSample = (long) i * MOTION_HISTORY_SEQUENCE_STRIDE;
+            MotionEvent event = MotionEvent.obtain(MOTION_HISTORY_BASE_TIME_MS,
+                    MOTION_HISTORY_BASE_TIME_MS + firstSample, action, firstSample,
+                    firstSample + MOTION_HISTORY_Y_OFFSET, 0);
+            event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try {
+                for (int k = 1; k <= MOTION_HISTORY_SIZE; k++) {
+                    long sample = firstSample + k;
+                    event.addBatch(MOTION_HISTORY_BASE_TIME_MS + sample, sample,
+                            sample + MOTION_HISTORY_Y_OFFSET, 1.0f, 1.0f, 0);
+                }
+                processMotionEvent(event);
+            } finally {
+                event.recycle();
+            }
+        }
+    }
+
+    private long dispatchMotionBurstOnUiThread(MotionEvent[] cycleEvents, int eventCount) {
+        AtomicLong elapsedMs = new AtomicLong(0L);
+        measureUiCallback(null, () -> {
+            long burstStartMs = SystemClock.uptimeMillis();
+            for (int i = 0; i < eventCount; i++) {
+                processMotionEvent(cycleEvents[i % cycleEvents.length]);
+            }
+            elapsedMs.set(SystemClock.uptimeMillis() - burstStartMs);
+        });
+        return elapsedMs.get();
+    }
+
+    /**
+     * Dispatches eventCount key-down events on the UI thread (eventCount - 1 KEYCODE_A events
+     * followed by one KEYCODE_Z sentinel) and returns how many onKeyDown accepted.
+     */
+    public int dispatchKeyBurstOnUiThread(int eventCount) {
+        int acceptedCount = 0;
+        for (int i = 0; i < eventCount; i++) {
+            int keyCode = (i == eventCount - 1) ? KeyEvent.KEYCODE_Z : KeyEvent.KEYCODE_A;
+            KeyEvent keyEvent = new KeyEvent(KeyEvent.ACTION_DOWN, keyCode);
+            if (onKeyDown(keyCode, keyEvent)) {
+                acceptedCount++;
+            }
+        }
+        return acceptedCount;
+    }
+
+    /**
+     * Dispatches one KEYCODE_A key-up event, nonRepeatFillCount non-repeat KEYCODE_B key-down
+     * events, and repeatCount auto-repeat KEYCODE_C key-down events on the UI thread. Returns how
+     * many callbacks returned true.
+     */
+    public int dispatchKeyTransitionAndRepeatBurstOnUiThread(
+            int nonRepeatFillCount, int repeatCount) {
+        int acceptedCount = 0;
+        long nowMs = SystemClock.uptimeMillis();
+        if (onKeyUp(KeyEvent.KEYCODE_A,
+                    new KeyEvent(nowMs, nowMs, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A, 0))) {
+            acceptedCount++;
+        }
+        for (int i = 0; i < nonRepeatFillCount; i++) {
+            if (onKeyDown(KeyEvent.KEYCODE_B,
+                        new KeyEvent(nowMs, nowMs, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_B, 0))) {
+                acceptedCount++;
+            }
+        }
+        for (int i = 0; i < repeatCount; i++) {
+            if (onKeyDown(KeyEvent.KEYCODE_C,
+                        new KeyEvent(nowMs, nowMs, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_C,
+                                i + 1))) {
+                acceptedCount++;
+            }
+        }
+        return acceptedCount;
+    }
+
+    /**
+     * Writes uncoalesced custom commands to the native command pipe on the UI thread until
+     * android_app_write_cmd returns false or maxWrites finishes. Wraps the loop in
+     * measureUiCallback so UiStallWatchdog detects blocking writes. Call while RESUMED and stalled.
+     */
+    public int saturateCommandPipeOnUiThread(int maxWrites) {
+        int[] written = new int[] {-1};
+        measureUiCallback(null,
+                () -> written[0] = nativeWriteCustomCommandsUntilPipeFull(maxWrites));
+        return written[0];
     }
 
     @Override

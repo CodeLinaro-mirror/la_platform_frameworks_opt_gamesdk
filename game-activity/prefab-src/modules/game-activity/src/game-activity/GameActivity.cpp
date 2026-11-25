@@ -254,7 +254,9 @@ static bool read_work(int fd, ActivityWork* outWork) {
     if (res == sizeof(ActivityWork)) return true;
 
     if (res < 0) {
-        ALOGW("Failed reading work fd: %s", strerror(errno));
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            ALOGW("Failed reading work fd: %s", strerror(errno));
+        }
     } else {
         ALOGW("Truncated reading work fd: %d", res);
     }
@@ -1172,7 +1174,7 @@ static bool onTouchEvent_native(JNIEnv* env, jobject javaGameActivity, jlong han
     NativeCode* code = (NativeCode*)handle;
     if (code->callbacks.onTouchEvent == nullptr) return false;
 
-    static GameActivityMotionEvent c_event;
+    GameActivityMotionEvent c_event = {};
 
     c_event.deviceId = deviceId;
     c_event.source = source;
@@ -1193,7 +1195,9 @@ static bool onTouchEvent_native(JNIEnv* env, jobject javaGameActivity, jlong han
     c_event.precisionY = precisionY;
 
     GameActivityMotionEvent_fromJava(env, motionEvent, &c_event, pointerCount, historySize);
-    return code->callbacks.onTouchEvent(code, &c_event);
+    bool handled = code->callbacks.onTouchEvent(code, &c_event);
+    GameActivityMotionEvent_destroy(&c_event);
+    return handled;
 }
 
 static bool onKeyUp_native(JNIEnv* env, jobject javaGameActivity, jlong handle, jobject keyEvent) {
@@ -1201,7 +1205,7 @@ static bool onKeyUp_native(JNIEnv* env, jobject javaGameActivity, jlong handle, 
     NativeCode* code = (NativeCode*)handle;
     if (code->callbacks.onKeyUp == nullptr) return false;
 
-    static GameActivityKeyEvent c_event;
+    GameActivityKeyEvent c_event = {};
     GameActivityKeyEvent_fromJava(env, keyEvent, &c_event);
     return code->callbacks.onKeyUp(code, &c_event);
 }
@@ -1212,7 +1216,7 @@ static bool onKeyDown_native(JNIEnv* env, jobject javaGameActivity, jlong handle
     NativeCode* code = (NativeCode*)handle;
     if (code->callbacks.onKeyDown == nullptr) return false;
 
-    static GameActivityKeyEvent c_event;
+    GameActivityKeyEvent c_event = {};
     GameActivityKeyEvent_fromJava(env, keyEvent, &c_event);
     return code->callbacks.onKeyDown(code, &c_event);
 }

@@ -16,19 +16,23 @@
 
 #include <game-activity/GameActivityEvents.h>
 #include <game-activity/GameActivityLog.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/system_properties.h>
 
+#include <algorithm>
 #include <string>
 
 #include "GameActivityEvents_internal.h"
 #include "system_utils.h"
 
-static bool enabledAxes[GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT] = {
-        /* AMOTION_EVENT_AXIS_X */ true,
-        /* AMOTION_EVENT_AXIS_Y */ true,
-        // Disable all other axes by default (they can be enabled using
-        // `GameActivityPointerAxes_enableAxis`).
-        false};
+static bool enabledAxes[GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT] =
+        {/* AMOTION_EVENT_AXIS_X */ true,
+         /* AMOTION_EVENT_AXIS_Y */ true,
+         // Disable all other axes by default (they can be enabled using
+         // `GameActivityPointerAxes_enableAxis`).
+         false};
 
 extern "C" void GameActivityPointerAxes_enableAxis(int32_t axis) {
     if (axis < 0 || axis >= GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT) {
@@ -79,10 +83,12 @@ float GameActivityMotionEvent_getHistoricalAxisValue(const GameActivityMotionEve
         return 0;
     }
 
-    int pointerOffset = pointerIndex * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
-    int historyValuesOffset =
-            historyPos * event->pointerCount * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
-    return event->historicalAxisValues[historyValuesOffset + pointerOffset + axis];
+    const size_t pointerOffset =
+            static_cast<size_t>(pointerIndex) * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
+    const size_t historyValuesOffset = static_cast<size_t>(historyPos) *
+            static_cast<size_t>(event->pointerCount) * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
+    return event
+            ->historicalAxisValues[historyValuesOffset + pointerOffset + static_cast<size_t>(axis)];
 }
 
 static struct {
@@ -118,10 +124,95 @@ static struct {
     jmethodID getHistoricalAxisValue;
 } gMotionEventClassInfo;
 
+// Resets historical buffer fields on event and allocates axis and timestamp
+// arrays for pointerCount * historySize samples with overflow checks. Returns
+// false (leaving fields nulled and historySize set to 0) on invalid counts,
+// overflow, or allocation failure. Logs a warning on overflow or allocation
+// failure.
+static bool allocHistoricalBuffers(GameActivityMotionEvent* event, size_t pointerCount,
+                                   int historySize) {
+    event->historySize = 0;
+    event->historicalAxisValues = nullptr;
+    event->historicalEventTimesMillis = nullptr;
+    event->historicalEventTimesNanos = nullptr;
+
+    if (historySize <= 0 || pointerCount == 0) {
+        return false;
+    }
+
+    const size_t historyCount = static_cast<size_t>(historySize);
+    size_t axisValuesCount = 0;
+    bool overflow = historyCount > SIZE_MAX / sizeof(int64_t) ||
+            pointerCount > SIZE_MAX / GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
+    if (!overflow) {
+        const size_t axesPerSample = pointerCount * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
+        overflow = historyCount > SIZE_MAX / axesPerSample;
+        if (!overflow) {
+            axisValuesCount = historyCount * axesPerSample;
+            overflow = axisValuesCount > SIZE_MAX / sizeof(float);
+        }
+    }
+    if (overflow) {
+        ALOGW("Overflow computing historical motion buffer size (historySize=%d, pointerCount=%zu);"
+              " dropping history",
+              historySize, pointerCount);
+        return false;
+    }
+    float* historicalAxisValues = static_cast<float*>(malloc(sizeof(float) * axisValuesCount));
+    int64_t* historicalMillis = static_cast<int64_t*>(malloc(sizeof(int64_t) * historyCount));
+    int64_t* historicalNanos = static_cast<int64_t*>(malloc(sizeof(int64_t) * historyCount));
+    if (historicalAxisValues == nullptr || historicalMillis == nullptr ||
+        historicalNanos == nullptr) {
+        ALOGW("Failed to allocate historical motion buffers (historySize=%d, pointerCount=%zu);"
+              " dropping history",
+              historySize, pointerCount);
+        free(historicalAxisValues);
+        free(historicalMillis);
+        free(historicalNanos);
+        return false;
+    }
+
+    event->historySize = historySize;
+    event->historicalAxisValues = historicalAxisValues;
+    event->historicalEventTimesMillis = historicalMillis;
+    event->historicalEventTimesNanos = historicalNanos;
+    return true;
+}
+
 extern "C" void GameActivityMotionEvent_destroy(GameActivityMotionEvent* c_event) {
-    delete c_event->historicalAxisValues;
-    delete c_event->historicalEventTimesMillis;
-    delete c_event->historicalEventTimesNanos;
+    if (c_event == nullptr) {
+        return;
+    }
+    free(c_event->historicalAxisValues);
+    c_event->historicalAxisValues = nullptr;
+    free(c_event->historicalEventTimesMillis);
+    c_event->historicalEventTimesMillis = nullptr;
+    free(c_event->historicalEventTimesNanos);
+    c_event->historicalEventTimesNanos = nullptr;
+    c_event->historySize = 0;
+}
+
+extern "C" void GameActivityMotionEvent_copy(GameActivityMotionEvent* dst,
+                                             const GameActivityMotionEvent* src) {
+    *dst = *src;
+    if (src->historicalAxisValues == nullptr || src->historicalEventTimesMillis == nullptr ||
+        src->historicalEventTimesNanos == nullptr ||
+        !allocHistoricalBuffers(dst, static_cast<size_t>(src->pointerCount), src->historySize)) {
+        dst->historySize = 0;
+        dst->historicalAxisValues = nullptr;
+        dst->historicalEventTimesMillis = nullptr;
+        dst->historicalEventTimesNanos = nullptr;
+        return;
+    }
+
+    const size_t historyCount = static_cast<size_t>(src->historySize);
+    const size_t axisValuesCount = historyCount * static_cast<size_t>(src->pointerCount) *
+            GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
+    memcpy(dst->historicalAxisValues, src->historicalAxisValues, sizeof(float) * axisValuesCount);
+    memcpy(dst->historicalEventTimesMillis, src->historicalEventTimesMillis,
+           sizeof(int64_t) * historyCount);
+    memcpy(dst->historicalEventTimesNanos, src->historicalEventTimesNanos,
+           sizeof(int64_t) * historyCount);
 }
 
 static void initMotionEvents(JNIEnv* env) {
@@ -176,7 +267,8 @@ static void initMotionEvents(JNIEnv* env) {
 extern "C" void GameActivityMotionEvent_fromJava(JNIEnv* env, jobject motionEvent,
                                                  GameActivityMotionEvent* out_event,
                                                  int pointerCount, int historySize) {
-    pointerCount = std::min(pointerCount, GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT);
+    pointerCount =
+            std::max(0, std::min(pointerCount, GAMEACTIVITY_MAX_NUM_POINTERS_IN_MOTION_EVENT));
     out_event->pointerCount = pointerCount;
     for (int i = 0; i < pointerCount; ++i) {
         out_event->pointers[i] = {
@@ -201,11 +293,9 @@ extern "C" void GameActivityMotionEvent_fromJava(JNIEnv* env, jobject motionEven
         }
     }
 
-    out_event->historySize = historySize;
-    out_event->historicalAxisValues =
-            new float[historySize * pointerCount * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT];
-    out_event->historicalEventTimesMillis = new int64_t[historySize];
-    out_event->historicalEventTimesNanos = new int64_t[historySize];
+    if (!allocHistoricalBuffers(out_event, static_cast<size_t>(pointerCount), historySize)) {
+        return;
+    }
 
     for (int historyIndex = 0; historyIndex < historySize; historyIndex++) {
         out_event->historicalEventTimesMillis[historyIndex] =
@@ -214,9 +304,10 @@ extern "C" void GameActivityMotionEvent_fromJava(JNIEnv* env, jobject motionEven
         out_event->historicalEventTimesNanos[historyIndex] =
                 out_event->historicalEventTimesMillis[historyIndex] * 1000000;
         for (int i = 0; i < pointerCount; ++i) {
-            int pointerOffset = i * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
-            int historyAxisOffset =
-                    historyIndex * pointerCount * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
+            const size_t pointerOffset =
+                    static_cast<size_t>(i) * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
+            const size_t historyAxisOffset = static_cast<size_t>(historyIndex) *
+                    static_cast<size_t>(pointerCount) * GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
             float* axisValues = &out_event->historicalAxisValues[historyAxisOffset + pointerOffset];
             for (int axisIndex = 0; axisIndex < GAME_ACTIVITY_POINTER_INFO_AXIS_COUNT;
                  ++axisIndex) {

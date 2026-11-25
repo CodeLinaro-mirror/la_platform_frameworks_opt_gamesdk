@@ -56,6 +56,35 @@ constexpr useconds_t kUsPerMs = 1000;
 // runs android_main.
 constexpr int kDestroyGateSafetyTimeoutMs = 15000;
 
+// Number of event streams that a test can tell apart in the drained motion events. A test gives
+// each event of stream n a Y coordinate of n.
+constexpr int kMotionStreamCount = 2;
+
+// X coordinate that is reported for a stream when no event of the stream was drained.
+constexpr float kNoMotionSample = -1.0f;
+
+// Pattern of the events that TestGameActivity.dispatchMovesWithHistoryOnUiThread sends. Event i
+// has kMotionHistorySize historical samples and one current sample. Sample k has
+// x = i * kMotionHistorySequenceStride + k, y = x + kMotionHistoryYOffset and
+// event time kMotionHistoryBaseTimeMs + i * kMotionHistorySequenceStride + k.
+constexpr int kMotionHistorySize = 2;
+constexpr int64_t kMotionHistorySequenceStride = 4;
+constexpr float kMotionHistoryYOffset = 0.5f;
+constexpr int64_t kMotionHistoryBaseTimeMs = 1000000;
+constexpr int64_t kNanosPerMs = 1000000;
+
+// Uncoalesced custom command byte written to test non-blocking pipe saturation. Avoids -1
+// (no-command sentinel) and all library APP_CMD_* values.
+constexpr int8_t kTestPipeSaturationCmd = -2;
+
+// Check cadence (in writes) for g_abort_stall_requested during pipe saturation so a blocking-pipe
+// regression exits promptly once the watchdog aborts the stall.
+constexpr int kPipeSaturationAbortCheckInterval = 1024;
+
+// Return codes for nativeWriteCustomCommandsUntilPipeFull when the write loop does not hit EAGAIN.
+constexpr jint kPipeSaturationNoActiveStall = -2;
+constexpr jint kPipeSaturationCapOrAborted = -1;
+
 std::atomic<int32_t> g_on_pause_sleep_duration_ms{0};
 std::atomic<int> last_trim_memory_level{-1};
 std::atomic<int> last_key_code{-1};
@@ -82,7 +111,31 @@ bool g_stall_started = false;
 bool g_stall_finished = false;
 bool g_post_stall_commands_drained = false;
 bool g_abort_stall = false;
+// Atomic mirror of g_abort_stall updated in resetNativeTestState, startNativeLoopStall,
+// abortNativeStall, and android_main so lock-free loops can observe stall cancellation.
+std::atomic<bool> g_abort_stall_requested{false};
 std::atomic<int32_t> g_window_queries_during_stall{0};
+std::atomic<int64_t> g_drained_motion_events{0};
+// Total key events drained by the native thread since the last startNativeLoopStall or
+// resetNativeTestState.
+std::atomic<int64_t> g_drained_key_events{0};
+// Key code of the first key event drained since the last startNativeLoopStall or
+// resetNativeTestState, or -1.
+std::atomic<int> g_first_drained_key_code{-1};
+
+// What drain_input_buffers found in the motion events that it drained since the last
+// startNativeLoopStall or resetNativeTestState. Guarded by g_state_mutex.
+struct DrainedMotionReport {
+    // X coordinate of the newest drained event of each stream.
+    float newest_x_by_stream[kMotionStreamCount] = {kNoMotionSample, kNoMotionSample};
+    // Events with history that matches, or does not match, the kMotionHistory pattern.
+    int64_t history_matching = 0;
+    int64_t history_mismatching = 0;
+    // Sequence numbers of the oldest and the newest event with matching history, or -1.
+    int64_t history_first_sequence = -1;
+    int64_t history_last_sequence = -1;
+};
+DrainedMotionReport g_drained_motion_report;
 
 // Window commands that handle_cmd received since the last startNativeLoopStall or
 // resetNativeTestState. Guarded by g_state_mutex.
@@ -194,6 +247,10 @@ void invoke_sync_ui_work_on_destroy() {
 // counters on each INIT_WINDOW. All counters reset in resetNativeTestState and
 // startNativeLoopStall.
 void record_window_command(const struct android_app* app, int32_t cmd) {
+    if (cmd != APP_CMD_INIT_WINDOW && cmd != APP_CMD_TERM_WINDOW && cmd != APP_CMD_WINDOW_RESIZED &&
+        cmd != APP_CMD_WINDOW_REDRAW_NEEDED) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_state_mutex);
     WindowCommandCounts& counts = g_window_command_counts;
     switch (cmd) {
@@ -370,12 +427,77 @@ bool run_pending_game_loop_stall(struct android_app* app) {
     return true;
 }
 
+// Returns true if the history of the event matches the kMotionHistory pattern, and stores the
+// sequence number of the event.
+bool history_matches_pattern(const GameActivityMotionEvent& event, int64_t* sequence) {
+    if (GameActivityMotionEvent_getHistorySize(&event) != kMotionHistorySize ||
+        event.pointerCount != 1) {
+        return false;
+    }
+    const float current_x = GameActivityPointerAxes_getX(&event.pointers[0]);
+    const int64_t first_sample = static_cast<int64_t>(current_x) - kMotionHistorySize;
+    if (first_sample < 0 || first_sample % kMotionHistorySequenceStride != 0 ||
+        GameActivityPointerAxes_getY(&event.pointers[0]) != current_x + kMotionHistoryYOffset) {
+        return false;
+    }
+    for (int h = 0; h < kMotionHistorySize; ++h) {
+        const float expected_x = static_cast<float>(first_sample + h);
+        const int64_t expected_time_ms = kMotionHistoryBaseTimeMs + first_sample + h;
+        if (GameActivityMotionEvent_getHistoricalX(&event, 0, h) != expected_x ||
+            GameActivityMotionEvent_getHistoricalY(&event, 0, h) !=
+                    expected_x + kMotionHistoryYOffset ||
+            event.historicalEventTimesMillis[h] != expected_time_ms ||
+            event.historicalEventTimesNanos[h] != expected_time_ms * kNanosPerMs) {
+            return false;
+        }
+    }
+    *sequence = first_sample / kMotionHistorySequenceStride;
+    return true;
+}
+
+// Updates g_drained_motion_report under g_state_mutex from drained motion
+// events. Validates history-bearing events against the kMotionHistory pattern
+// and records the first and last matching sequence numbers. For non-history
+// events where Y matches a stream index, records the newest X coordinate.
+// Counters reset in resetNativeTestState and startNativeLoopStall.
+void inspect_drained_motion_events(const struct android_input_buffer* input_buffer) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    DrainedMotionReport& report = g_drained_motion_report;
+    for (uint64_t i = 0; i < input_buffer->motionEventsCount; ++i) {
+        const GameActivityMotionEvent& event = input_buffer->motionEvents[i];
+        if (GameActivityMotionEvent_getHistorySize(&event) > 0) {
+            int64_t sequence = -1;
+            if (history_matches_pattern(event, &sequence)) {
+                if (report.history_matching++ == 0) {
+                    report.history_first_sequence = sequence;
+                }
+                report.history_last_sequence = sequence;
+            } else {
+                ++report.history_mismatching;
+            }
+        } else if (event.pointerCount > 0) {
+            const float stream = GameActivityPointerAxes_getY(&event.pointers[0]);
+            for (int n = 0; n < kMotionStreamCount; ++n) {
+                if (stream == static_cast<float>(n)) {
+                    report.newest_x_by_stream[n] = GameActivityPointerAxes_getX(&event.pointers[0]);
+                }
+            }
+        }
+    }
+}
+
 void drain_input_buffers(struct android_app* app) {
     struct android_input_buffer* input_buffer = android_app_swap_input_buffers(app);
     if (input_buffer != nullptr) {
         for (uint64_t i = 0; i < input_buffer->keyEventsCount; ++i) {
-            last_key_code = input_buffer->keyEvents[i].keyCode;
+            const int key_code = input_buffer->keyEvents[i].keyCode;
+            int expected = -1;
+            g_first_drained_key_code.compare_exchange_strong(expected, key_code);
+            last_key_code = key_code;
         }
+        inspect_drained_motion_events(input_buffer);
+        g_drained_motion_events.fetch_add(static_cast<int64_t>(input_buffer->motionEventsCount));
+        g_drained_key_events.fetch_add(static_cast<int64_t>(input_buffer->keyEventsCount));
         android_app_clear_motion_events(input_buffer);
         android_app_clear_key_events(input_buffer);
     }
@@ -444,6 +566,9 @@ JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_resetNati
     g_window_queries_during_stall.store(0);
     g_max_concurrent_android_main.store(0);
     g_android_main_generations_entered.store(0);
+    g_drained_motion_events.store(0);
+    g_drained_key_events.store(0);
+    g_first_drained_key_code.store(-1);
 
     std::lock_guard<std::mutex> lock(g_state_mutex);
     g_current_app_generation = 0;
@@ -453,8 +578,10 @@ JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_resetNati
     g_destroy_probe_text_input = false;
     g_destroy_expected_text.clear();
     g_window_command_counts = WindowCommandCounts();
+    g_drained_motion_report = DrainedMotionReport();
     g_pending_stall_duration_ms = 0;
     g_abort_stall = true;
+    g_abort_stall_requested.store(true);
     g_state_cv.notify_all();
 }
 
@@ -496,11 +623,17 @@ JNIEXPORT jboolean JNICALL Java_com_google_androidgamesdk_TestGameActivity_start
         return JNI_FALSE;
     }
     g_abort_stall = false;
+    g_abort_stall_requested.store(false);
     g_stall_started = false;
     g_stall_finished = false;
     g_post_stall_commands_drained = false;
     g_window_queries_during_stall.store(0);
+    g_drained_motion_events.store(0);
+    g_drained_key_events.store(0);
+    g_first_drained_key_code.store(-1);
+    last_key_code.store(-1);
     g_window_command_counts = WindowCommandCounts();
+    g_drained_motion_report = DrainedMotionReport();
     g_pending_stall_duration_ms = durationMs;
     if (g_current_app->looper != nullptr) {
         ALooper_wake(g_current_app->looper);
@@ -515,6 +648,7 @@ JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_abortNati
     std::lock_guard<std::mutex> lock(g_state_mutex);
     g_pending_stall_duration_ms = 0;
     g_abort_stall = true;
+    g_abort_stall_requested.store(true);
     g_state_cv.notify_all();
 }
 
@@ -555,6 +689,83 @@ Java_com_google_androidgamesdk_TestGameActivity_nativeGetWindowCommandCounts(JNI
     const jsize count = sizeof(values) / sizeof(values[0]);
     jintArray result = env->NewIntArray(count);
     env->SetIntArrayRegion(result, 0, count, values);
+    return result;
+}
+
+JNIEXPORT jlong JNICALL Java_com_google_androidgamesdk_TestGameActivity_getDrainedMotionEventCount(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jlong>(g_drained_motion_events.load());
+}
+
+// Returns the number of key events drained since the last startNativeLoopStall or
+// resetNativeTestState.
+JNIEXPORT jlong JNICALL Java_com_google_androidgamesdk_TestGameActivity_getDrainedKeyEventCount(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jlong>(g_drained_key_events.load());
+}
+
+// Returns the first key code drained since the last startNativeLoopStall or resetNativeTestState,
+// or -1.
+JNIEXPORT jint JNICALL Java_com_google_androidgamesdk_TestGameActivity_getFirstDrainedKeyCode(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jint>(g_first_drained_key_code.load());
+}
+
+// Writes uncoalesced kTestPipeSaturationCmd bytes to msgwrite via android_app_write_cmd until it
+// returns false or maxWrites completes. Call on the UI thread while RESUMED and stalled so
+// android_app stays alive after releasing g_state_mutex. Polls g_abort_stall_requested every
+// kPipeSaturationAbortCheckInterval writes. Returns the count written before false, -1 if maxWrites
+// or stall abort stops the loop, or -2 if no stall is active.
+JNIEXPORT jint JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_nativeWriteCustomCommandsUntilPipeFull(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint maxWrites) {
+    struct android_app* app = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_current_app == nullptr || !g_stall_started || g_stall_finished) {
+            return kPipeSaturationNoActiveStall;
+        }
+        app = g_current_app;
+    }
+    for (jint written = 0; written < maxWrites; ++written) {
+        if ((written % kPipeSaturationAbortCheckInterval) == 0 &&
+            g_abort_stall_requested.load(std::memory_order_acquire)) {
+            return kPipeSaturationCapOrAborted;
+        }
+        if (!android_app_write_cmd(app, kTestPipeSaturationCmd)) {
+            return written;
+        }
+    }
+    return kPipeSaturationCapOrAborted;
+}
+
+JNIEXPORT jfloat JNICALL Java_com_google_androidgamesdk_TestGameActivity_getNewestDrainedMotionX(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint stream) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (stream < 0 || stream >= kMotionStreamCount) {
+        return kNoMotionSample;
+    }
+    return g_drained_motion_report.newest_x_by_stream[stream];
+}
+
+// The order of the values matches the constructor of TestGameActivity.MotionHistoryReport.
+JNIEXPORT jlongArray JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_nativeGetMotionHistoryReport(JNIEnv* env,
+                                                                             jclass /*clazz*/) {
+    DrainedMotionReport report;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        report = g_drained_motion_report;
+    }
+    const jlong values[] = {
+            report.history_matching,
+            report.history_mismatching,
+            report.history_first_sequence,
+            report.history_last_sequence,
+    };
+    const jsize count = sizeof(values) / sizeof(values[0]);
+    jlongArray result = env->NewLongArray(count);
+    env->SetLongArrayRegion(result, 0, count, values);
     return result;
 }
 
@@ -744,6 +955,7 @@ void android_main(struct android_app* app) {
         g_is_resumed = (app->activityState == APP_CMD_RESUME);
         g_native_main_exited = false;
         g_abort_stall = false;
+        g_abort_stall_requested.store(false);
         g_state_cv.notify_all();
     }
 
