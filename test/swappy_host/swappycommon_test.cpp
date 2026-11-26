@@ -1933,4 +1933,22 @@ TEST_F(SwappyCommonHostTest, AppSwapFloorChangeNotifiesSwapIntervalChanged) {
               std::vector<std::chrono::nanoseconds>{2 * k60HzPeriod});
 }
 
+TEST_F(SwappyCommonHostTest, PassiveRefreshSwitchesKeep60FpsForFramesWithinFrameMarginOfVsync) {
+    // 16.2 ms frames meet a 60 Hz cadence. Their 17.2 ms pipelined time (with
+    // FRAME_MARGIN) used to size 25 ms on a passive switch to 120 Hz and
+    // 33.3 ms on the switch back to 60 Hz.
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    harness.runFrames(150, 16'200us, 4ms, 100us);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+
+    harness.triggerPassiveDisplayRateChange(k120HzPeriod);
+    harness.runFrames(2, 16'200us, 4ms, 100us);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k120HzPeriod);
+
+    harness.triggerPassiveDisplayRateChange(k60HzPeriod);
+    harness.runFrames(2, 16'200us, 4ms, 100us);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+}
+
 } // namespace

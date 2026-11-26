@@ -20,6 +20,7 @@
 
 #include <chrono>
 #include <memory>
+#include <utility>
 
 using namespace swappy;
 using namespace std::chrono_literals;
@@ -678,7 +679,7 @@ TEST(ClassicPacingImplTest, AutoSwapDisabledTimingChangeForgetsClearedFrameTime)
 TEST(ClassicPacingImplTest, AutoSwapThresholdChangePreservesFrameTimeAcrossImmediateTimingSwitch) {
     ClassicPacingImplementation pacing;
     FrameDurations durations;
-    feed(durations, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms);
+    feed(durations, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
     ASSERT_TRUE(durations.hasEnoughSamples());
 
     const TimingChange loosenThreshold{
@@ -778,4 +779,207 @@ TEST(ClassicPacingImplTest, StepSlowerHeldAtCeilingStillVotesMeasuredFrameTime) 
     EXPECT_EQ(result.autoSwapInterval, 2);
     ASSERT_TRUE(result.vote.frameRateHz.has_value());
     EXPECT_NEAR(*result.vote.frameRateHz, 1e9f / 17'200'000.f, 0.05f);
+}
+
+TEST(ClassicPacingImplTest, PassiveTimingChangeSizesIntervalFromFrameWorkWithoutFrameMargin) {
+    // 24.3 ms frames fit a 40 Hz (25 ms) period. Their pipelined time adds the
+    // 1 ms FRAME_MARGIN (25.3 ms), which used to size interval 2 (50 ms).
+    for (const auto& [oldRefreshPeriod, oldSwapInterval] :
+         {std::pair{k60Hz, 2}, std::pair{k30Hz, 1}}) {
+        SCOPED_TRACE(oldRefreshPeriod.count());
+        ClassicPacingImplementation pacing;
+        FrameDurations durations;
+        feed(durations, TimePoint{}, kFramesToFillWindow, k60Hz, 24'300us);
+        ASSERT_TRUE(durations.hasEnoughSamples());
+
+        const TimingChange change{
+                .oldRefreshPeriod = oldRefreshPeriod,
+                .newRefreshPeriod = k40Hz,
+                .swapDuration = k60Hz,
+        };
+        const PacingResult result =
+                pacing.onDisplayTimingsChanged(oldSwapInterval, PipelineMode::On, durations,
+                                               change);
+        EXPECT_EQ(result.autoSwapInterval, 1);
+    }
+}
+
+TEST(ClassicPacingImplTest, PassiveTimingChangeKeepsHealthyPacedPeriodDespiteHitchInflatedMean) {
+    // Five 60 ms hitches lift the 2 s mean to ~17.2 ms while 96% of frames meet
+    // the 60 FPS cadence. A passive switch between 60 Hz and 120 Hz keeps
+    // 16.67 ms instead of re-deriving 25 ms or 33.3 ms from the mean.
+    const auto feedHitchedWindow = [](FrameDurations& durations) {
+        const TimePoint now =
+                feed(durations, TimePoint{}, kFramesToFillWindow - 5, k60Hz, 15'500us);
+        feed(durations, now, 5, k60Hz, 60ms, 0ns, /*miss=*/true);
+    };
+    ClassicPacingImplementation pacing;
+
+    FrameDurations to120Hz;
+    feedHitchedWindow(to120Hz);
+    ASSERT_LE(to120Hz.getMissedFramePercent(), FRAME_DROP_THRESHOLD);
+    ASSERT_GT(to120Hz.getAverageFrameTime().getCpuTime(), k60Hz);
+    const PacingResult upResult = pacing.onDisplayTimingsChanged(1, PipelineMode::On, to120Hz,
+                                                                 TimingChange{
+                                                                         .oldRefreshPeriod = k60Hz,
+                                                                         .newRefreshPeriod = k120Hz,
+                                                                         .swapDuration = k60Hz,
+                                                                 });
+    EXPECT_EQ(upResult.autoSwapInterval, 2);
+
+    FrameDurations to60Hz;
+    feedHitchedWindow(to60Hz);
+    const PacingResult downResult =
+            pacing.onDisplayTimingsChanged(2, PipelineMode::On, to60Hz,
+                                           TimingChange{
+                                                   .oldRefreshPeriod = k120Hz,
+                                                   .newRefreshPeriod = k60Hz,
+                                                   .swapDuration = k60Hz,
+                                           });
+    EXPECT_EQ(downResult.autoSwapInterval, 1);
+}
+
+TEST(ClassicPacingImplTest, PassiveTimingChangeSizesIntervalFromFrameWorkWhenCadenceMisses) {
+    // With 15% of frames missing the 60 FPS cadence, the measured work, not the
+    // old paced period, sizes the interval on the new panel.
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    const TimePoint now = feed(durations, TimePoint{}, kFramesToFillWindow - 20, k60Hz, 15'500us);
+    feed(durations, now, 20, k60Hz, 60ms, 0ns, /*miss=*/true);
+    ASSERT_GT(durations.getMissedFramePercent(), FRAME_DROP_THRESHOLD);
+
+    const PacingResult result = pacing.onDisplayTimingsChanged(1, PipelineMode::On, durations,
+                                                               TimingChange{
+                                                                       .oldRefreshPeriod = k60Hz,
+                                                                       .newRefreshPeriod = k120Hz,
+                                                                       .swapDuration = k60Hz,
+                                                               });
+    // (110 * 15.5 ms + 20 * 60 ms) / 130 = 22.3 ms of work needs 3 periods (25 ms).
+    EXPECT_EQ(result.autoSwapInterval, 3);
+}
+
+TEST(ClassicPacingImplTest, PassiveTimingChangeKeepsPacedPeriodMeasuredJustAboveRefreshMultiple) {
+    // A 60 Hz period measured 0.7 us long (16,667,367 ns) still paces
+    // 2 * 8,333,333 ns within DURATION_ROUNDING_MARGIN, so a switch to 120 Hz
+    // keeps 16.67 ms despite a hitch-inflated 17.2 ms mean.
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    const TimePoint now = feed(durations, TimePoint{}, kFramesToFillWindow - 5, k60Hz, 15'500us);
+    feed(durations, now, 5, k60Hz, 60ms, 0ns, /*miss=*/true);
+
+    const PacingResult result =
+            pacing.onDisplayTimingsChanged(1, PipelineMode::On, durations,
+                                           TimingChange{
+                                                   .oldRefreshPeriod = 16'667'367ns,
+                                                   .newRefreshPeriod = k120Hz,
+                                                   .swapDuration = k60Hz,
+                                           });
+    EXPECT_EQ(result.autoSwapInterval, 2);
+}
+
+TEST(ClassicPacingImplTest, TimingChangeKeepsFrameMarginForCadencesFasterThanOldPacedPeriod) {
+    // 16.5 ms frames (17.5 ms hint) paced at 33.3 ms after a step slower meet
+    // every deadline there. A timing change must not size the faster cadence
+    // they were stepped off from the margin-free 16.5 ms: 120 Hz sizes 3
+    // (25 ms) rather than 2, and re-applying 60 Hz keeps 2 rather than 1.
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    feed(durations, TimePoint{}, kFramesToFillWindow, k30Hz, 16'500us);
+    ASSERT_EQ(durations.getMissedFramePercent(), 0);
+
+    const PacingResult to120Hz = pacing.onDisplayTimingsChanged(2, PipelineMode::On, durations,
+                                                                TimingChange{
+                                                                        .oldRefreshPeriod = k60Hz,
+                                                                        .newRefreshPeriod = k120Hz,
+                                                                        .swapDuration = k60Hz,
+                                                                });
+    EXPECT_EQ(to120Hz.autoSwapInterval, 3);
+
+    const PacingResult reapply = pacing.onDisplayTimingsChanged(2, PipelineMode::On, durations,
+                                                                TimingChange{
+                                                                        .oldRefreshPeriod = k60Hz,
+                                                                        .newRefreshPeriod = k60Hz,
+                                                                        .swapDuration = k60Hz,
+                                                                });
+    EXPECT_EQ(reapply.autoSwapInterval, 2);
+}
+
+TEST(ClassicPacingImplTest, TimingChangeKeepsFrameMarginWhileFramesMiss) {
+    // 33 ms of work misses 15% of 33.3 ms deadlines. Re-applying 60 Hz sizes
+    // 34 ms with FRAME_MARGIN (interval 3) instead of keeping the 33.3 ms
+    // cadence the frames miss until the ladder steps.
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    const TimePoint now = feed(durations, TimePoint{}, kFramesToFillWindow - 20, 2 * k60Hz, 33ms);
+    feed(durations, now, 20, 2 * k60Hz, 33ms, 0ns, /*miss=*/true);
+
+    const PacingResult result = pacing.onDisplayTimingsChanged(2, PipelineMode::On, durations,
+                                                               TimingChange{
+                                                                       .oldRefreshPeriod = k60Hz,
+                                                                       .newRefreshPeriod = k60Hz,
+                                                                       .swapDuration = k60Hz,
+                                                               });
+    EXPECT_EQ(result.autoSwapInterval, 3);
+}
+
+TEST(ClassicPacingImplTest, TimingReapplyKeepsIntervalForFramesWithinFrameMarginOfVsync) {
+    // 16.2 ms frames meet a 60 Hz cadence, but their 17.2 ms pipelined time
+    // used to re-derive interval 2 (30 FPS) whenever timings were re-applied at
+    // the same refresh period: on a window rebind or a max auto-swap change.
+    ClassicPacingImplementation pacing;
+
+    FrameDurations windowDurations;
+    feed(windowDurations, TimePoint{}, kFramesToFillWindow, k60Hz, 16'200us);
+    const PacingResult windowResult =
+            pacing.onDisplayTimingsChanged(1, PipelineMode::On, windowDurations,
+                                           TimingChange{
+                                                   .oldRefreshPeriod = k60Hz,
+                                                   .newRefreshPeriod = k60Hz,
+                                                   .swapDuration = k60Hz,
+                                           });
+    EXPECT_EQ(windowResult.autoSwapInterval, 1);
+
+    FrameDurations thresholdDurations;
+    feed(thresholdDurations, TimePoint{}, kFramesToFillWindow, k60Hz, 16'200us);
+    const PacingResult thresholdResult =
+            pacing.onDisplayTimingsChanged(1, PipelineMode::On, thresholdDurations,
+                                           TimingChange{
+                                                   .oldRefreshPeriod = k60Hz,
+                                                   .newRefreshPeriod = k60Hz,
+                                                   .swapDuration = k60Hz,
+                                                   .autoSwapIntervalThreshold = k30Hz,
+                                                   .autoSwapIntervalThresholdChanged = true,
+                                           });
+    EXPECT_EQ(thresholdResult.autoSwapInterval, 1);
+    EXPECT_FALSE(thresholdResult.configChanged);
+}
+
+TEST(ClassicPacingImplTest, TimingChangeAfterLadderDownshiftKeepsFrameMarginOfRememberedHint) {
+    // 16.5 ms frames (17.5 ms pipelined hint) miss 15% of 60 FPS deadlines, so
+    // the ladder steps 60 Hz from interval 1 to 2 and clears the samples. Its
+    // vote moves the panel to 120 Hz before new samples arrive. Sizing from the
+    // remembered hint keeps the 1 ms margin the ladder stepped on: interval 3
+    // (25 ms), not interval 2 (16.67 ms), which just missed.
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    const TimePoint now = feed(durations, TimePoint{}, kFramesToFillWindow - 20, k60Hz, 16'500us);
+    feed(durations, now, 20, k60Hz, 16'500us, 0ns, /*miss=*/true);
+    ASSERT_GT(durations.getMissedFramePercent(), FRAME_DROP_THRESHOLD);
+
+    const PacingResult downshift =
+            pacing.updateSwapInterval(1, PipelineMode::On, durations, k60Hz, k60Hz, 50ms, true,
+                                      kSetFrameRateVotable);
+    ASSERT_TRUE(downshift.configChanged);
+    ASSERT_EQ(downshift.autoSwapInterval, 2);
+    ASSERT_FALSE(durations.hasEnoughSamples());
+
+    const PacingResult result = pacing.onDisplayTimingsChanged(downshift.autoSwapInterval,
+                                                               downshift.pipelineMode, durations,
+                                                               TimingChange{
+                                                                       .oldRefreshPeriod = k60Hz,
+                                                                       .newRefreshPeriod = k120Hz,
+                                                                       .swapDuration = k60Hz,
+                                                               },
+                                                               kSetFrameRateVotable);
+    EXPECT_EQ(result.autoSwapInterval, 3);
 }

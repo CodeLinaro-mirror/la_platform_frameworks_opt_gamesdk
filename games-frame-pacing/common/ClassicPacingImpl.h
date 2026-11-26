@@ -211,7 +211,29 @@ public:
                 : mLastClearedPipelineFrameTime;
         const auto targetDuration = rememberedPipelineFrameTime != 0ns ? rememberedPipelineFrameTime
                                                                        : change.swapDuration;
+        // Size from the frame time with FRAME_MARGIN, as the ladder does. A
+        // remembered hint is the frame time the ladder just stepped on.
         int32_t autoSwapInterval = calculateSwapInterval(targetDuration, change.newRefreshPeriod);
+        // The 2 s mean includes hitches of up to 100 ms, so trust the miss rate,
+        // as the ladder does.
+        if (livePipelineFrameTime != 0ns &&
+            durations.getMissedFramePercent() <= FRAME_DROP_THRESHOLD) {
+            const auto keptInterval =
+                    swapIntervalForPacedPeriod(oldPacedPeriod, change.newRefreshPeriod);
+            if (keptInterval.has_value()) {
+                // Keep a cadence that meets its deadlines rather than stepping
+                // slower. A faster cadence keeps FRAME_MARGIN, as the ladder's
+                // SwapFaster does, so a timing change cannot undo a step slower.
+                autoSwapInterval = std::min(autoSwapInterval, *keptInterval);
+            } else {
+                // The new refresh period cannot pace the old one, as when the
+                // platform serves a 39.5 Hz vote at 40 Hz. That vote already
+                // added FRAME_MARGIN, and adding it again would step one interval
+                // past the served rate, so size from the frame work alone.
+                autoSwapInterval = calculateSwapInterval(livePipelineFrameTime - FRAME_MARGIN,
+                                                         change.newRefreshPeriod);
+            }
+        }
 
         const bool swapIntervalValid =
                 change.newRefreshPeriod * autoSwapInterval + DURATION_ROUNDING_MARGIN >=
@@ -268,6 +290,26 @@ private:
     void restartSamples(FrameDurations& durations, std::chrono::nanoseconds pipelineFrameTime) {
         durations.clear();
         mLastClearedPipelineFrameTime = pipelineFrameTime;
+    }
+
+    // Returns the swap interval that paces pacedPeriod on refreshPeriod within
+    // DURATION_ROUNDING_MARGIN, or nullopt when no multiple of refreshPeriod
+    // does (for example, 33.3 ms on a 25 ms panel).
+    [[nodiscard]] static std::optional<int32_t> swapIntervalForPacedPeriod(
+            std::chrono::nanoseconds pacedPeriod, std::chrono::nanoseconds refreshPeriod) {
+        using namespace std::chrono_literals;
+        if (pacedPeriod <= 0ns || refreshPeriod <= 0ns) {
+            return std::nullopt;
+        }
+        // Round to the nearest multiple: calculateSwapInterval() rounds up once
+        // the remainder passes REFRESH_RATE_MARGIN, which would reject paced
+        // periods up to DURATION_ROUNDING_MARGIN above a multiple.
+        const int64_t interval = (pacedPeriod + refreshPeriod / 2) / refreshPeriod;
+        if (interval < 1 || interval > INT32_MAX ||
+            std::chrono::abs(refreshPeriod * interval - pacedPeriod) > DURATION_ROUNDING_MARGIN) {
+            return std::nullopt;
+        }
+        return static_cast<int32_t>(interval);
     }
 
     RefreshRateVote voteClampedRefreshPeriod(int32_t swapInterval, const AutoSwapBounds& bounds,
