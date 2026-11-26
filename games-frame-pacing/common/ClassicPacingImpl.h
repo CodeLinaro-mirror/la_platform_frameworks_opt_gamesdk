@@ -225,7 +225,7 @@ public:
         if (change.autoSwapIntervalThresholdChanged && !change.swapDurationChanged) {
             restartSamples(durations, rememberedPipelineFrameTime);
             // Report the re-clamp so the caller notifies swapIntervalChanged
-            // listeners; app floor and refresh-period changes do not.
+            // listeners.
             configChanged = autoSwapInterval != currentSwapInterval;
             vote = voteClampedRefreshPeriod(autoSwapInterval, bounds, targetDuration,
                                             change.swapDuration, change.autoSwapIntervalThreshold,

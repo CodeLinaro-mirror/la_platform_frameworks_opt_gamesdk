@@ -1847,4 +1847,90 @@ TEST_F(SwappyCommonHostTest, LongPauseRestartsSampleWindowWithoutSpuriousDownshi
     EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k60HzPeriod);
 }
 
+TEST_F(SwappyCommonHostTest, PassiveRefreshRateCapAndRecoveryNotifySwapIntervalChanged) {
+    // An OS thermal cap drops a 90 Hz panel to 60 Hz and later lifts it. Both
+    // passive changes move getSwapIntervalNS(), so listeners must hear about them.
+    SimulatedSwappyHarness harness(makeSettings(k90HzPeriod), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(k90HzPeriod.count());
+    harness.runFrames(4, 3ms, 3ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), k90HzPeriod);
+
+    struct CallbackState {
+        SwappyCommon* swappy = nullptr;
+        std::vector<std::chrono::nanoseconds> observedSwapDurations;
+    } callbackState{.swappy = &harness.swappy()};
+    SwappyTracer tracer{};
+    tracer.userData = &callbackState;
+    tracer.swapIntervalChanged = [](void* data) {
+        auto* state = static_cast<CallbackState*>(data);
+        state->observedSwapDurations.push_back(state->swappy->getSwapDuration());
+    };
+    harness.swappy().addTracerCallbacks(tracer);
+
+    harness.triggerPassiveDisplayRateChange(k60HzPeriod);
+    harness.runFrames(2, 3ms, 3ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+    EXPECT_EQ(callbackState.observedSwapDurations,
+              std::vector<std::chrono::nanoseconds>{k60HzPeriod});
+
+    harness.triggerPassiveDisplayRateChange(k90HzPeriod);
+    harness.runFrames(2, 3ms, 3ms);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k90HzPeriod);
+    EXPECT_EQ(callbackState.observedSwapDurations,
+              (std::vector<std::chrono::nanoseconds>{k60HzPeriod, k90HzPeriod}));
+}
+
+TEST_F(SwappyCommonHostTest,
+       PassiveRefreshSwitchKeepingPacedPeriodDoesNotNotifySwapIntervalChanged) {
+    // 2 * 8,333,333 ns and 16,666,667 ns differ by 1 ns: a 120 Hz <-> 60 Hz
+    // switch at 60 FPS keeps the paced period, so listeners are not notified.
+    SimulatedSwappyHarness harness(makeSettings(k120HzPeriod), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    harness.runFrames(4, 3ms, 3ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), 2 * k120HzPeriod);
+
+    int callCount = 0;
+    SwappyTracer tracer{};
+    tracer.userData = &callCount;
+    tracer.swapIntervalChanged = [](void* data) { ++(*static_cast<int*>(data)); };
+    harness.swappy().addTracerCallbacks(tracer);
+
+    harness.triggerPassiveDisplayRateChange(k60HzPeriod);
+    harness.runFrames(2, 3ms, 3ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+    harness.triggerPassiveDisplayRateChange(k120HzPeriod);
+    harness.runFrames(2, 3ms, 3ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), 2 * k120HzPeriod);
+
+    EXPECT_EQ(callCount, 0);
+}
+
+TEST_F(SwappyCommonHostTest, AppSwapFloorChangeNotifiesSwapIntervalChanged) {
+    // Raising the app swap floor from 60 FPS to 30 FPS moves getSwapIntervalNS()
+    // without a ladder decision or a refresh-rate change, so listeners hear
+    // about it once.
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    harness.runFrames(4, 3ms, 3ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+
+    struct CallbackState {
+        SwappyCommon* swappy = nullptr;
+        std::vector<std::chrono::nanoseconds> observedSwapDurations;
+    } callbackState{.swappy = &harness.swappy()};
+    SwappyTracer tracer{};
+    tracer.userData = &callbackState;
+    tracer.swapIntervalChanged = [](void* data) {
+        auto* state = static_cast<CallbackState*>(data);
+        state->observedSwapDurations.push_back(state->swappy->getSwapDuration());
+    };
+    harness.swappy().addTracerCallbacks(tracer);
+
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_30FPS);
+    harness.runFrames(2, 3ms, 3ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), 2 * k60HzPeriod);
+    EXPECT_EQ(callbackState.observedSwapDurations,
+              std::vector<std::chrono::nanoseconds>{2 * k60HzPeriod});
+}
+
 } // namespace

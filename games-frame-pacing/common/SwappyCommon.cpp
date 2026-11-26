@@ -344,14 +344,21 @@ void SwappyCommon::onPostSwap(const SwapHandlers& h) {
 
     refreshSupportedRefreshPeriods();
 
-    if (updateSwapInterval()) {
-        swapIntervalChangedCallbacks();
+    // Display timing updates, such as an OS refresh-rate cap, change the swap
+    // interval without a ladder decision. Notify listeners once per frame,
+    // after both updates, whenever getSwapIntervalNS() moves.
+    const nanoseconds swapDurationBefore = getSwapDuration();
+    const bool ladderConfigChanged = updateSwapInterval();
+    if (ladderConfigChanged) {
         std::lock_guard<std::mutex> lock(mMutex);
         TRACE_INT("mPipelineMode", static_cast<int>(mPipelineMode));
         TRACE_INT("mAutoSwapInterval", mAutoSwapInterval);
     }
-
-    if (updateDisplayTimings()) {
+    const bool timingConfigChanged = updateDisplayTimings();
+    // 2 * 8,333,333 ns and 16,666,667 ns are the same 60 FPS cadence.
+    const bool pacedPeriodChanged =
+            std::chrono::abs(getSwapDuration() - swapDurationBefore) > DURATION_ROUNDING_MARGIN;
+    if (ladderConfigChanged || timingConfigChanged || pacedPeriodChanged) {
         swapIntervalChangedCallbacks();
     }
     SWAPPY_TRACE_SETTINGS(mTraceSession, buildTraceSettingsSnapshot());
