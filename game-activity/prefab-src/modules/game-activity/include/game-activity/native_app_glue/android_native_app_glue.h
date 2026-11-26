@@ -452,6 +452,9 @@ enum NativeAppGlueAppCmd : int8_t {
 /**
  * Call when ALooper_pollOnce() returns LOOPER_ID_MAIN, reading the next
  * app command message.
+ *
+ * Returns -1 if there is no command to process. Ignore a -1 return value,
+ * and do not use -1 as a custom command when calling this function.
  */
 int8_t android_app_read_cmd(struct android_app* android_app);
 

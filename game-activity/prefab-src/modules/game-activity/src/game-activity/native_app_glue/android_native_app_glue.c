@@ -32,7 +32,16 @@
 #define NATIVE_APP_GLUE_MOTION_EVENTS_DEFAULT_BUF_SIZE 16
 #define NATIVE_APP_GLUE_KEY_EVENTS_DEFAULT_BUF_SIZE 4
 
-#define NATIVE_APP_GLUE_CMD_WAIT_TIMEOUT_SECONDS 2
+/*
+ * Maximum cumulative UI-thread wait across an entire backgrounding transition
+ * (onPause, onNativeWindowDestroyed, onSaveInstanceState, and onStop combined).
+ *
+ * Only actual blocked pthread_cond_timedwait time is charged against this
+ * budget so idle paused states (e.g. translucent dialogs, PiP, split-screen)
+ * do not starve later surface teardown or state saving, while stalled native
+ * threads stay 3,000 ms below Android's 5,000 ms input dispatching ANR limit.
+ */
+#define NATIVE_APP_GLUE_BACKGROUND_WAIT_BUDGET_MS 2000ULL
 
 /*
  * Maximum UI-thread wait in onDestroy (android_app_free) for the native game
@@ -90,6 +99,38 @@ struct android_app_impl {
     /* Ownership refcount (protected by app.mutex): 1 for UI thread + 1 for
      * the detached native game thread. */
     int refCount;
+
+    /* Cumulative UI-thread blocked duration (in nanoseconds of condClockId)
+     * spent across a backgrounding sequence (onPause, onNativeWindowDestroyed,
+     * onSaveInstanceState, onStop). Cleared on START, RESUME, and INIT_WINDOW
+     * once the native thread catches up. Protected by app.mutex. */
+    uint64_t backgroundWaitSpentNs;
+
+    /* Records a deferred reset of backgroundWaitSpentNs when START, RESUME,
+     * or INIT_WINDOW runs while completedSyncSeq < enqueuedSyncSeq. Cleared
+     * when the native thread catches up or a new background wait starts.
+     * Protected by app.mutex. */
+    bool resetBackgroundBudgetOnCatchup;
+
+    /* Monotonic FIFO sequence counters for synced background commands
+     * (PAUSE, STOP, TERM_WINDOW, SAVE_STATE). Protected by app.mutex. */
+    uint64_t enqueuedSyncSeq;
+    uint64_t completedSyncSeq;
+
+    /* Unread APP_CMD_INIT_WINDOW bytes in msgpipe and how many were cancelled
+     * by surface destruction before native read them. app.pendingWindow holds
+     * the UI-retained ref to the live surface. Protected by app.mutex. */
+    uint32_t unreadInits;
+    uint32_t cancelledInits;
+
+    /* True while onSaveInstanceState is actively awaiting APP_CMD_SAVE_STATE
+     * so post_exec_cmd can free unawaited late payloads immediately. */
+    bool saveStateWaiting;
+
+    /* Set by android_app_free before waking g_android_main_cond so a
+     * destroyed queued generation wakes immediately and skips android_main.
+     * Protected by g_android_main_mutex. */
+    bool destroyPending;
 };
 
 #if defined(__cplusplus)
@@ -101,6 +142,18 @@ _Static_assert(offsetof(struct android_app_impl, app) == 0,
 #else
 typedef char android_app_impl_offset_check[(offsetof(struct android_app_impl, app) == 0) ? 1 : -1];
 #endif
+
+/*
+ * Serializes process-wide android_main generations on the native game thread
+ * so Activity recreation after a timed-out onDestroy wait never runs two
+ * android_main bodies concurrently. Waiting generations block on
+ * g_android_main_cond rather than holding g_android_main_mutex across
+ * android_main, so android_app_free wakes destroyed queued generations
+ * immediately. Never nest g_android_main_mutex with android_app->mutex.
+ */
+static pthread_mutex_t g_android_main_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_android_main_cond = PTHREAD_COND_INITIALIZER;
+static bool g_android_main_running = false;
 
 static inline struct android_app_impl* to_impl(struct android_app* app) {
     return (struct android_app_impl*)app;
@@ -123,23 +176,187 @@ static struct timespec ns_to_timespec(uint64_t ns) {
     return ts;
 }
 
-static void free_saved_state(struct android_app* android_app) {
-    pthread_mutex_lock(&android_app->mutex);
+static const char* android_app_get_cmd_name(int8_t cmd);
+
+/*
+ * Resets backgroundWaitSpentNs to 0 when completedSyncSeq == enqueuedSyncSeq.
+ * Otherwise sets resetBackgroundBudgetOnCatchup so the reset runs once the
+ * native thread finishes all enqueued synchronous commands. The caller must
+ * hold impl->app.mutex.
+ */
+static void request_background_budget_reset_locked(struct android_app_impl* impl) {
+    if (impl->completedSyncSeq == impl->enqueuedSyncSeq) {
+        impl->backgroundWaitSpentNs = 0;
+        impl->resetBackgroundBudgetOnCatchup = false;
+    } else {
+        impl->resetBackgroundBudgetOnCatchup = true;
+    }
+}
+
+/*
+ * Advances completedSyncSeq after a synchronous command finishes. Clears
+ * backgroundWaitSpentNs and resetBackgroundBudgetOnCatchup if a deferred
+ * foreground reset is pending and completedSyncSeq == enqueuedSyncSeq. The
+ * caller must hold impl->app.mutex.
+ */
+static void complete_sync_cmd_locked(struct android_app_impl* impl) {
+    impl->completedSyncSeq++;
+    if (impl->resetBackgroundBudgetOnCatchup && impl->completedSyncSeq == impl->enqueuedSyncSeq) {
+        impl->backgroundWaitSpentNs = 0;
+        impl->resetBackgroundBudgetOnCatchup = false;
+    }
+}
+
+/*
+ * Writes a synchronous lifecycle command and waits for the native thread to
+ * complete it in FIFO order (completedSyncSeq >= targetSeq). Clears any
+ * pending resetBackgroundBudgetOnCatchup before writing. Wait time shares
+ * NATIVE_APP_GLUE_BACKGROUND_WAIT_BUDGET_MS (2,000 ms) and charges only actual
+ * blocked wait time to backgroundWaitSpentNs, clamped to the budget. The caller
+ * must hold impl->app.mutex, which pthread_cond_timedwait temporarily releases.
+ * Returns true if the command completed. Returns false if the write failed,
+ * app.destroyed was set before completion, or the budget was exhausted. Logs a
+ * warning on timeout or skipped wait unless app.destroyed is set.
+ */
+static bool write_cmd_and_wait_locked(struct android_app_impl* impl, int8_t cmd) {
+    impl->resetBackgroundBudgetOnCatchup = false;
+    if (!android_app_write_cmd(&impl->app, cmd)) {
+        return false;
+    }
+    const uint64_t targetSeq = ++impl->enqueuedSyncSeq;
+    const uint64_t budgetNs = NATIVE_APP_GLUE_BACKGROUND_WAIT_BUDGET_MS * NATIVE_APP_GLUE_NS_PER_MS;
+    if (impl->backgroundWaitSpentNs < budgetNs && !impl->app.destroyed) {
+        const uint64_t startNs = get_clock_now_ns(impl->condClockId);
+        const struct timespec ts =
+                ns_to_timespec(startNs + (budgetNs - impl->backgroundWaitSpentNs));
+        while (impl->completedSyncSeq < targetSeq && !impl->app.destroyed) {
+            if (pthread_cond_timedwait(&impl->app.cond, &impl->app.mutex, &ts) == ETIMEDOUT) {
+                break;
+            }
+        }
+        const uint64_t nowNs = get_clock_now_ns(impl->condClockId);
+        if (nowNs > startNs) {
+            const uint64_t elapsedNs = nowNs - startNs;
+            if (elapsedNs >= budgetNs - impl->backgroundWaitSpentNs) {
+                impl->backgroundWaitSpentNs = budgetNs;
+            } else {
+                impl->backgroundWaitSpentNs += elapsedNs;
+            }
+        }
+    }
+    if (impl->completedSyncSeq >= targetSeq) {
+        return true;
+    }
+    if (!impl->app.destroyed) {
+        LOGW("UI wait for %s timed out/skipped (shared %llu ms background budget exhausted)",
+             android_app_get_cmd_name(cmd),
+             (unsigned long long)NATIVE_APP_GLUE_BACKGROUND_WAIT_BUDGET_MS);
+    }
+    return false;
+}
+
+/*
+ * Frees android_app->savedState if non-NULL, clears savedState to NULL, and
+ * resets savedStateSize to 0. The caller must hold android_app->mutex, or call
+ * this after impl->refCount reaches 0 during final teardown.
+ */
+static void free_saved_state_locked(struct android_app* android_app) {
     if (android_app->savedState != NULL) {
         free(android_app->savedState);
         android_app->savedState = NULL;
         android_app->savedStateSize = 0;
     }
+}
+
+static void free_saved_state(struct android_app* android_app) {
+    pthread_mutex_lock(&android_app->mutex);
+    free_saved_state_locked(android_app);
     pthread_mutex_unlock(&android_app->mutex);
 }
 
+/*
+ * Reads the next deliverable command from android_app->msgread into *out_cmd,
+ * retrying on EINTR and applying read-time window and saved-state transitions.
+ * Because msgread is blocking and ALooper_pollOnce() guarantees only the first
+ * byte, retries after dropping a stale window command run a zero-timeout
+ * poll(POLLIN) to avoid blocking. Returns true after writing *out_cmd,
+ * preserving -1 for custom commands. Returns false on read or poll failure,
+ * EOF, or an empty pipe after a drop, leaving *out_cmd unchanged.
+ */
+static bool android_app_try_read_cmd(struct android_app* android_app, int8_t* out_cmd) {
+    struct android_app_impl* impl = to_impl(android_app);
+    bool checkReady = false;
+    for (;;) {
+        if (checkReady) {
+            struct pollfd pfd = {android_app->msgread, POLLIN, 0};
+            if (poll(&pfd, 1, 0) <= 0) {
+                return false;
+            }
+        }
+        int8_t cmd;
+        ssize_t bytes_read;
+        do {
+            bytes_read = read(android_app->msgread, &cmd, sizeof(cmd));
+        } while (bytes_read < 0 && errno == EINTR);
+
+        if (bytes_read != (ssize_t)sizeof(cmd)) {
+            LOGE("No data on command pipe!");
+            return false;
+        }
+
+        if (cmd == APP_CMD_INIT_WINDOW) {
+            /*
+             * Match each read INIT_WINDOW against unreadInits and
+             * cancelledInits in FIFO order. Skip it when cancelledInits > 0
+             * because an earlier queued surface was destroyed before read.
+             * Otherwise acquire pendingWindow under android_app->mutex and
+             * release any previous window ref after unlocking so teardown
+             * never runs under the lock.
+             */
+            ANativeWindow* staleWindow = NULL;
+            bool skipped = false;
+            pthread_mutex_lock(&android_app->mutex);
+            if (impl->unreadInits > 0) {
+                --impl->unreadInits;
+            }
+            if (impl->cancelledInits > 0) {
+                --impl->cancelledInits;
+                skipped = true;
+            } else {
+                staleWindow = android_app->window;
+                android_app->window = android_app->pendingWindow;
+                if (android_app->window != NULL) {
+                    ANativeWindow_acquire(android_app->window);
+                }
+            }
+            pthread_mutex_unlock(&android_app->mutex);
+            if (staleWindow != NULL) {
+                ANativeWindow_release(staleWindow);
+            }
+            if (skipped) {
+                checkReady = true;
+                continue;
+            }
+        } else if ((cmd == APP_CMD_WINDOW_RESIZED || cmd == APP_CMD_WINDOW_REDRAW_NEEDED) &&
+                   android_app->window == NULL) {
+            // These commands were queued for a surface that was destroyed before this thread
+            // read its APP_CMD_INIT_WINDOW. There is no window to resize or redraw, so drop them.
+            checkReady = true;
+            continue;
+        } else if (cmd == APP_CMD_SAVE_STATE) {
+            free_saved_state(android_app);
+        }
+
+        *out_cmd = cmd;
+        return true;
+    }
+}
+
 int8_t android_app_read_cmd(struct android_app* android_app) {
-    int8_t cmd;
-    if (read(android_app->msgread, &cmd, sizeof(cmd)) != sizeof(cmd)) {
-        LOGE("No data on command pipe!");
+    int8_t cmd = -1;
+    if (!android_app_try_read_cmd(android_app, &cmd)) {
         return -1;
     }
-    if (cmd == APP_CMD_SAVE_STATE) free_saved_state(android_app);
     return cmd;
 }
 
@@ -177,15 +394,10 @@ void android_app_pre_exec_cmd(struct android_app* android_app, int8_t cmd) {
 
         case APP_CMD_INIT_WINDOW:
             LOGV("APP_CMD_INIT_WINDOW");
-            pthread_mutex_lock(&android_app->mutex);
-            android_app->window = android_app->pendingWindow;
-            pthread_cond_broadcast(&android_app->cond);
-            pthread_mutex_unlock(&android_app->mutex);
             break;
 
         case APP_CMD_TERM_WINDOW:
             LOGV("APP_CMD_TERM_WINDOW");
-            pthread_cond_broadcast(&android_app->cond);
             break;
 
         case APP_CMD_RESUME:
@@ -195,7 +407,6 @@ void android_app_pre_exec_cmd(struct android_app* android_app, int8_t cmd) {
             LOGV("activityState=%d", cmd);
             pthread_mutex_lock(&android_app->mutex);
             android_app->activityState = cmd;
-            pthread_cond_broadcast(&android_app->cond);
             pthread_mutex_unlock(&android_app->mutex);
             break;
 
@@ -223,19 +434,38 @@ void android_app_pre_exec_cmd(struct android_app* android_app, int8_t cmd) {
 }
 
 void android_app_post_exec_cmd(struct android_app* android_app, int8_t cmd) {
+    struct android_app_impl* impl = to_impl(android_app);
     switch (cmd) {
-        case APP_CMD_TERM_WINDOW:
+        case APP_CMD_TERM_WINDOW: {
             LOGV("APP_CMD_TERM_WINDOW");
+            ANativeWindow* windowToRelease = NULL;
             pthread_mutex_lock(&android_app->mutex);
+            windowToRelease = android_app->window;
             android_app->window = NULL;
+            complete_sync_cmd_locked(impl);
             pthread_cond_broadcast(&android_app->cond);
             pthread_mutex_unlock(&android_app->mutex);
+            if (windowToRelease != NULL) {
+                ANativeWindow_release(windowToRelease);
+            }
             break;
+        }
 
         case APP_CMD_SAVE_STATE:
             LOGV("APP_CMD_SAVE_STATE");
             pthread_mutex_lock(&android_app->mutex);
-            android_app->stateSaved = 1;
+            complete_sync_cmd_locked(impl);
+            if (!impl->saveStateWaiting || impl->completedSyncSeq != impl->enqueuedSyncSeq) {
+                free_saved_state_locked(android_app);
+            }
+            pthread_cond_broadcast(&android_app->cond);
+            pthread_mutex_unlock(&android_app->mutex);
+            break;
+
+        case APP_CMD_PAUSE:
+        case APP_CMD_STOP:
+            pthread_mutex_lock(&android_app->mutex);
+            complete_sync_cmd_locked(impl);
             pthread_cond_broadcast(&android_app->cond);
             pthread_mutex_unlock(&android_app->mutex);
             break;
@@ -256,11 +486,15 @@ static void android_app_release_ref(struct android_app_impl* impl) {
         return;
     }
 
-    if (impl->app.savedState != NULL) {
-        free(impl->app.savedState);
-        impl->app.savedState = NULL;
-        impl->app.savedStateSize = 0;
+    if (impl->app.window != NULL) {
+        ANativeWindow_release(impl->app.window);
+        impl->app.window = NULL;
     }
+    if (impl->app.pendingWindow != NULL) {
+        ANativeWindow_release(impl->app.pendingWindow);
+        impl->app.pendingWindow = NULL;
+    }
+    free_saved_state_locked(&impl->app);
 
     for (int i = 0; i < NATIVE_APP_GLUE_MAX_INPUT_BUFFERS; ++i) {
         struct android_input_buffer* buf = &impl->app.inputBuffers[i];
@@ -290,8 +524,12 @@ static void android_app_release_ref(struct android_app_impl* impl) {
 
 static void android_app_destroy(struct android_app* android_app) {
     LOGV("android_app_destroy!");
-    free_saved_state(android_app);
+    ANativeWindow* windowToRelease = NULL;
     pthread_mutex_lock(&android_app->mutex);
+    free_saved_state_locked(android_app);
+
+    windowToRelease = android_app->window;
+    android_app->window = NULL;
 
     if (android_app->config != NULL) {
         AConfiguration_delete(android_app->config);
@@ -301,6 +539,10 @@ static void android_app_destroy(struct android_app* android_app) {
     android_app->destroyed = 1;
     pthread_cond_broadcast(&android_app->cond);
     pthread_mutex_unlock(&android_app->mutex);
+
+    if (windowToRelease != NULL) {
+        ANativeWindow_release(windowToRelease);
+    }
 }
 
 static const char* android_app_get_cmd_name(int8_t cmd) {
@@ -354,7 +596,10 @@ static const char* android_app_get_cmd_name(int8_t cmd) {
 
 static void process_cmd(struct android_app* app, struct android_poll_source* source) {
     (void)source;
-    int8_t cmd = android_app_read_cmd(app);
+    int8_t cmd = -1;
+    if (!android_app_try_read_cmd(app, &cmd)) {
+        return;
+    }
     android_app_pre_exec_cmd(app, cmd);
     if (app->onAppCmd != NULL) {
         uint64_t start = get_now_ns();
@@ -404,7 +649,23 @@ static void* android_app_entry(void* param) {
     pthread_cond_broadcast(&android_app->cond);
     pthread_mutex_unlock(&android_app->mutex);
 
-    android_main(android_app);
+    pthread_mutex_lock(&g_android_main_mutex);
+    while (g_android_main_running && !impl->destroyPending) {
+        pthread_cond_wait(&g_android_main_cond, &g_android_main_mutex);
+    }
+    const bool shouldRunMain = !impl->destroyPending;
+    if (shouldRunMain) {
+        g_android_main_running = true;
+    }
+    pthread_mutex_unlock(&g_android_main_mutex);
+
+    if (shouldRunMain) {
+        android_main(android_app);
+        pthread_mutex_lock(&g_android_main_mutex);
+        g_android_main_running = false;
+        pthread_cond_broadcast(&g_android_main_cond);
+        pthread_mutex_unlock(&g_android_main_mutex);
+    }
 
     GameActivity_releaseInternal(activity);
     android_app_destroy(android_app);
@@ -537,38 +798,53 @@ bool android_app_write_cmd(struct android_app* android_app, int8_t cmd) {
 
 static void android_app_set_window(struct android_app* android_app, ANativeWindow* window) {
     LOGV("android_app_set_window called");
+    struct android_app_impl* impl = to_impl(android_app);
+    ANativeWindow* windowToRelease = NULL;
+
+    if (window != NULL) {
+        ANativeWindow_acquire(window);
+    }
+
     pthread_mutex_lock(&android_app->mutex);
     if (android_app->pendingWindow != NULL) {
-        android_app_write_cmd(android_app, APP_CMD_TERM_WINDOW);
+        windowToRelease = android_app->pendingWindow;
+        android_app->pendingWindow = NULL;
+        if (impl->unreadInits > impl->cancelledInits) {
+            ++impl->cancelledInits;
+        } else {
+            write_cmd_and_wait_locked(impl, APP_CMD_TERM_WINDOW);
+        }
     }
-    android_app->pendingWindow = window;
+
     if (window != NULL) {
-        android_app_write_cmd(android_app, APP_CMD_INIT_WINDOW);
-    }
-    // The app thread sets `destroyed` when android_main returns. After that no thread adopts
-    // pendingWindow, so do not wait for it.
-    while (android_app->window != android_app->pendingWindow && !android_app->destroyed) {
-        pthread_cond_wait(&android_app->cond, &android_app->mutex);
+        if (android_app_write_cmd(android_app, APP_CMD_INIT_WINDOW)) {
+            request_background_budget_reset_locked(impl);
+            android_app->pendingWindow = window;
+            ++impl->unreadInits;
+            window = NULL;
+        }
     }
     pthread_mutex_unlock(&android_app->mutex);
+
+    if (windowToRelease != NULL) {
+        ANativeWindow_release(windowToRelease);
+    }
+    if (window != NULL) {
+        ANativeWindow_release(window);
+    }
 }
 
 static void android_app_set_activity_state(struct android_app* android_app, int8_t cmd) {
+    struct android_app_impl* impl = to_impl(android_app);
     pthread_mutex_lock(&android_app->mutex);
-    if (android_app_write_cmd(android_app, cmd)) {
-        // app.cond measures deadlines on condClockId, so the deadline must come from that clock.
-        const struct timespec timeout = ns_to_timespec(
-                get_clock_now_ns(to_impl(android_app)->condClockId) +
-                NATIVE_APP_GLUE_CMD_WAIT_TIMEOUT_SECONDS * NATIVE_APP_GLUE_NS_PER_SEC);
-
-        int wait_result = 0;
-        while (android_app->activityState != cmd) {
-            wait_result = pthread_cond_timedwait(&android_app->cond, &android_app->mutex, &timeout);
-            if (wait_result == ETIMEDOUT) {
-                LOGE("android_app_set_activity_state timed out waiting for cmd %d", cmd);
-                break;
-            }
+    if (cmd == APP_CMD_START || cmd == APP_CMD_RESUME) {
+        if (android_app_write_cmd(android_app, cmd)) {
+            request_background_budget_reset_locked(impl);
         }
+    } else if (cmd == APP_CMD_PAUSE || cmd == APP_CMD_STOP) {
+        write_cmd_and_wait_locked(impl, cmd);
+    } else {
+        android_app_write_cmd(android_app, cmd);
     }
     pthread_mutex_unlock(&android_app->mutex);
 }
@@ -579,24 +855,31 @@ static void android_app_free(struct android_app* android_app) {
     }
     struct android_app_impl* impl = to_impl(android_app);
 
+    pthread_mutex_lock(&g_android_main_mutex);
+    impl->destroyPending = true;
+    pthread_cond_broadcast(&g_android_main_cond);
+    pthread_mutex_unlock(&g_android_main_mutex);
+
     pthread_mutex_lock(&android_app->mutex);
-    uint64_t deadlineNs = get_clock_now_ns(impl->condClockId) +
-            NATIVE_APP_GLUE_DESTROY_WAIT_TIMEOUT_MS * NATIVE_APP_GLUE_NS_PER_MS;
-    struct timespec ts = ns_to_timespec(deadlineNs);
-    if (!android_app_write_cmd(android_app, APP_CMD_DESTROY)) {
-        android_app->destroyRequested = 1;
-        if (!android_app->destroyed && android_app->looper != NULL) {
-            ALooper_wake(android_app->looper);
-        }
-    }
-    while (!android_app->destroyed) {
-        if (pthread_cond_timedwait(&android_app->cond, &android_app->mutex, &ts) == ETIMEDOUT) {
-            if (!android_app->destroyed) {
-                LOGW("Timed out after %llu ms waiting for APP_CMD_DESTROY; "
-                     "deferring android_app teardown until native thread exits",
-                     (unsigned long long)NATIVE_APP_GLUE_DESTROY_WAIT_TIMEOUT_MS);
+    if (!android_app->destroyed) {
+        uint64_t deadlineNs = get_clock_now_ns(impl->condClockId) +
+                NATIVE_APP_GLUE_DESTROY_WAIT_TIMEOUT_MS * NATIVE_APP_GLUE_NS_PER_MS;
+        struct timespec ts = ns_to_timespec(deadlineNs);
+        if (!android_app_write_cmd(android_app, APP_CMD_DESTROY)) {
+            android_app->destroyRequested = 1;
+            if (android_app->looper != NULL) {
+                ALooper_wake(android_app->looper);
             }
-            break;
+        }
+        while (!android_app->destroyed) {
+            if (pthread_cond_timedwait(&android_app->cond, &android_app->mutex, &ts) == ETIMEDOUT) {
+                if (!android_app->destroyed) {
+                    LOGW("Timed out after %llu ms waiting for APP_CMD_DESTROY; "
+                         "deferring android_app teardown until native thread exits",
+                         (unsigned long long)NATIVE_APP_GLUE_DESTROY_WAIT_TIMEOUT_MS);
+                }
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&android_app->mutex);
@@ -628,23 +911,26 @@ static void onSaveInstanceState(GameActivity* activity, SaveInstanceStateRecallb
     LOGV("SaveInstanceState: %p", activity);
 
     struct android_app* android_app = ToApp(activity);
-    pthread_mutex_lock(&android_app->mutex);
-    android_app->stateSaved = 0;
-    android_app_write_cmd(android_app, APP_CMD_SAVE_STATE);
-    while (!android_app->stateSaved) {
-        pthread_cond_wait(&android_app->cond, &android_app->mutex);
-    }
+    struct android_app_impl* impl = to_impl(android_app);
+    void* savedState = NULL;
+    size_t savedStateSize = 0;
 
-    if (android_app->savedState != NULL) {
-        // Tell the Java side about our state.
-        recallback((const char*)android_app->savedState, android_app->savedStateSize, context);
-        // Now we can free it.
-        free(android_app->savedState);
+    pthread_mutex_lock(&android_app->mutex);
+    impl->saveStateWaiting = true;
+    if (write_cmd_and_wait_locked(impl, APP_CMD_SAVE_STATE)) {
+        savedState = android_app->savedState;
+        savedStateSize = android_app->savedStateSize;
         android_app->savedState = NULL;
         android_app->savedStateSize = 0;
     }
-
+    impl->saveStateWaiting = false;
     pthread_mutex_unlock(&android_app->mutex);
+
+    if (savedState != NULL) {
+        // Tell the Java side about our state while SaveInstanceLocals is still on stack.
+        recallback((const char*)savedState, (int)savedStateSize, context);
+        free(savedState);
+    }
 }
 
 static void onPause(GameActivity* activity) {

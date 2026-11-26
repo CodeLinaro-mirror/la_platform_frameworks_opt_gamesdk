@@ -15,6 +15,7 @@
  */
 
 #include <android/log.h>
+#include <android/native_window.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -39,11 +40,21 @@ namespace {
 // Short idle poll timeout (ms) so the native loop stays responsive without spinning at 0 ms.
 constexpr int kLooperIdlePollTimeoutMs = 2;
 
+// Slice duration (ms) during a simulated heavy frame stall between window checks and abort checks.
+constexpr int kStallTickIntervalMs = 10;
+
+// Small deterministic state payload allocated on APP_CMD_SAVE_STATE to exercise savedState
+// ownership and cleanup across both normal and timed-out lifecycle transitions.
+constexpr size_t kSavedStateTestPayloadBytes = 64;
+constexpr int kSavedStateFillByte = 0x5A;
+
+// Microseconds per millisecond for usleep conversion.
 constexpr useconds_t kUsPerMs = 1000;
 
-// Safety upper bound (ms) for a test-controlled destroy gate so a failed test never hangs
-// the native thread indefinitely.
-constexpr int kDestroyGateSafetyTimeoutMs = 10000;
+// Safety upper bound (ms) for a test-controlled destroy gate so a failed test never hangs the
+// native thread. Leaves headroom for a queued generation to launch and destroy while generation 1
+// runs android_main.
+constexpr int kDestroyGateSafetyTimeoutMs = 15000;
 
 std::atomic<int32_t> g_on_pause_sleep_duration_ms{0};
 std::atomic<int> last_trim_memory_level{-1};
@@ -57,9 +68,38 @@ bool key_event_filter(const GameActivityKeyEvent* event) {
 std::mutex g_state_mutex;
 std::condition_variable g_state_cv;
 struct android_app* g_current_app = nullptr;
+int32_t g_current_app_generation = 0;
 bool g_has_window = false;
 bool g_is_resumed = false;
 bool g_native_main_exited = true;
+
+std::atomic<int32_t> g_active_android_main_count{0};
+std::atomic<int32_t> g_max_concurrent_android_main{0};
+std::atomic<int32_t> g_android_main_generations_entered{0};
+
+int32_t g_pending_stall_duration_ms = 0;
+bool g_stall_started = false;
+bool g_stall_finished = false;
+bool g_post_stall_commands_drained = false;
+bool g_abort_stall = false;
+std::atomic<int32_t> g_window_queries_during_stall{0};
+
+// Window commands that handle_cmd received since the last startNativeLoopStall or
+// resetNativeTestState. Guarded by g_state_mutex.
+struct WindowCommandCounts {
+    int32_t init = 0;
+    int32_t term = 0;
+    int32_t resized = 0;
+    int32_t redraw_needed = 0;
+    // APP_CMD_INIT_WINDOW, APP_CMD_WINDOW_RESIZED and APP_CMD_WINDOW_REDRAW_NEEDED commands that
+    // arrived while app->window was NULL.
+    int32_t with_null_window = 0;
+    // APP_CMD_WINDOW_RESIZED and APP_CMD_WINDOW_REDRAW_NEEDED commands that arrived after the
+    // latest APP_CMD_INIT_WINDOW.
+    int32_t resized_since_init = 0;
+    int32_t redraw_needed_since_init = 0;
+};
+WindowCommandCounts g_window_command_counts;
 
 JavaVM* g_vm = nullptr;
 jclass g_test_activity_class = nullptr;
@@ -148,7 +188,41 @@ void invoke_sync_ui_work_on_destroy() {
     }
 }
 
+// Updates g_window_command_counts under g_state_mutex for window commands
+// (INIT_WINDOW, TERM_WINDOW, WINDOW_RESIZED, and WINDOW_REDRAW_NEEDED). Counts
+// non-TERM_WINDOW deliveries where app->window is null. Resets the since-init
+// counters on each INIT_WINDOW. All counters reset in resetNativeTestState and
+// startNativeLoopStall.
+void record_window_command(const struct android_app* app, int32_t cmd) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    WindowCommandCounts& counts = g_window_command_counts;
+    switch (cmd) {
+        case APP_CMD_INIT_WINDOW:
+            ++counts.init;
+            counts.resized_since_init = 0;
+            counts.redraw_needed_since_init = 0;
+            break;
+        case APP_CMD_TERM_WINDOW:
+            ++counts.term;
+            return;
+        case APP_CMD_WINDOW_RESIZED:
+            ++counts.resized;
+            ++counts.resized_since_init;
+            break;
+        case APP_CMD_WINDOW_REDRAW_NEEDED:
+            ++counts.redraw_needed;
+            ++counts.redraw_needed_since_init;
+            break;
+        default:
+            return;
+    }
+    if (app->window == nullptr) {
+        ++counts.with_null_window;
+    }
+}
+
 void handle_cmd(struct android_app* app, int32_t cmd) {
+    record_window_command(app, cmd);
     switch (cmd) {
         case APP_CMD_INIT_WINDOW: {
             std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -196,6 +270,15 @@ void handle_cmd(struct android_app* app, int32_t cmd) {
             }
             break;
         }
+        case APP_CMD_SAVE_STATE: {
+            void* payload = malloc(kSavedStateTestPayloadBytes);
+            if (payload != nullptr) {
+                memset(payload, kSavedStateFillByte, kSavedStateTestPayloadBytes);
+                app->savedState = payload;
+                app->savedStateSize = kSavedStateTestPayloadBytes;
+            }
+            break;
+        }
         case APP_CMD_DESTROY: {
             if (g_destroy_posts_sync_ui_work.exchange(false)) {
                 invoke_sync_ui_work_on_destroy();
@@ -235,6 +318,58 @@ void handle_cmd(struct android_app* app, int32_t cmd) {
 #endif
 }
 
+// Runs a pending stall requested by TestGameActivity.startNativeLoopStall for
+// app. Signals g_stall_started and probes ANativeWindow width and height every
+// kStallTickIntervalMs until the deadline, abortNativeStall, or
+// app->destroyRequested. Counts positive-dimension probes in
+// g_window_queries_during_stall, then signals g_stall_finished. Returns true if
+// a stall ran so android_main drains queued commands next, or false if no stall
+// was pending for app.
+bool run_pending_game_loop_stall(struct android_app* app) {
+    int32_t stall_ms = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (g_pending_stall_duration_ms <= 0 || g_current_app != app) {
+            return false;
+        }
+        stall_ms = g_pending_stall_duration_ms;
+        g_pending_stall_duration_ms = 0;
+        g_stall_started = true;
+        g_state_cv.notify_all();
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(stall_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        // app->window is mutated only on the native thread, so inspect it directly during the
+        // stall to catch any premature ANativeWindow_release UAF without touching internal locks.
+        ANativeWindow* window = app->window;
+        if (window != nullptr) {
+            volatile int32_t width = ANativeWindow_getWidth(window);
+            volatile int32_t height = ANativeWindow_getHeight(window);
+            if (width > 0 && height > 0) {
+                g_window_queries_during_stall.fetch_add(1);
+            }
+        }
+
+        std::unique_lock<std::mutex> lock(g_state_mutex);
+        if (g_abort_stall || app->destroyRequested != 0) {
+            break;
+        }
+        g_state_cv.wait_for(lock, std::chrono::milliseconds(kStallTickIntervalMs),
+                            [app] { return g_abort_stall || app->destroyRequested != 0; });
+        if (g_abort_stall || app->destroyRequested != 0) {
+            break;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_stall_finished = true;
+        g_state_cv.notify_all();
+    }
+    return true;
+}
+
 void drain_input_buffers(struct android_app* app) {
     struct android_input_buffer* input_buffer = android_app_swap_input_buffers(app);
     if (input_buffer != nullptr) {
@@ -252,10 +387,38 @@ void mark_native_main_exited(struct android_app* app) {
         g_current_app = nullptr;
         g_has_window = false;
         g_is_resumed = false;
-        g_native_main_exited = true;
+        g_post_stall_commands_drained = true;
         g_state_cv.notify_all();
     }
 }
+
+// Scoped guard that tracks android_main generations and concurrency. On
+// construction, increments g_android_main_generations_entered (storing the
+// 1-based value in generation), increments g_active_android_main_count, and
+// updates the g_max_concurrent_android_main peak. On destruction, decrements
+// the active count, marks g_native_main_exited when it reaches 0, and notifies
+// g_state_cv.
+struct ActiveAndroidMainGuard {
+    int32_t generation;
+
+    ActiveAndroidMainGuard() {
+        generation = g_android_main_generations_entered.fetch_add(1) + 1;
+        const int32_t active = g_active_android_main_count.fetch_add(1) + 1;
+        int32_t observed = g_max_concurrent_android_main.load();
+        while (active > observed &&
+               !g_max_concurrent_android_main.compare_exchange_weak(observed, active)) {
+        }
+    }
+
+    ~ActiveAndroidMainGuard() {
+        const int32_t remaining = g_active_android_main_count.fetch_sub(1) - 1;
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        if (remaining == 0) {
+            g_native_main_exited = true;
+        }
+        g_state_cv.notify_all();
+    }
+};
 
 } // namespace
 
@@ -278,13 +441,20 @@ JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_resetNati
     g_main_return_requested.store(false);
     g_main_returned_with_window.store(false);
     g_destroy_text_input_probe_ok.store(false);
+    g_window_queries_during_stall.store(0);
+    g_max_concurrent_android_main.store(0);
+    g_android_main_generations_entered.store(0);
 
     std::lock_guard<std::mutex> lock(g_state_mutex);
+    g_current_app_generation = 0;
     g_destroy_gate_enabled = false;
     g_destroy_gate_entered = false;
     g_destroy_gate_released = true;
     g_destroy_probe_text_input = false;
     g_destroy_expected_text.clear();
+    g_window_command_counts = WindowCommandCounts();
+    g_pending_stall_duration_ms = 0;
+    g_abort_stall = true;
     g_state_cv.notify_all();
 }
 
@@ -297,6 +467,95 @@ JNIEXPORT jboolean JNICALL Java_com_google_androidgamesdk_TestGameActivity_waitF
                                })
             ? JNI_TRUE
             : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_waitForNativeGenerationWindowReady(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint minGeneration, jint timeoutMs) {
+    std::unique_lock<std::mutex> lock(g_state_mutex);
+    return g_state_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                               [minGeneration] {
+                                   return g_current_app != nullptr &&
+                                           g_current_app_generation >= minGeneration &&
+                                           g_has_window && g_is_resumed;
+                               })
+            ? JNI_TRUE
+            : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_hasNativeWindow(JNIEnv* /*env*/, jclass /*clazz*/) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    return g_has_window ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_google_androidgamesdk_TestGameActivity_startNativeLoopStall(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint durationMs, jint startTimeoutMs) {
+    std::unique_lock<std::mutex> lock(g_state_mutex);
+    if (g_current_app == nullptr) {
+        return JNI_FALSE;
+    }
+    g_abort_stall = false;
+    g_stall_started = false;
+    g_stall_finished = false;
+    g_post_stall_commands_drained = false;
+    g_window_queries_during_stall.store(0);
+    g_window_command_counts = WindowCommandCounts();
+    g_pending_stall_duration_ms = durationMs;
+    if (g_current_app->looper != nullptr) {
+        ALooper_wake(g_current_app->looper);
+    }
+    const bool started = g_state_cv.wait_for(lock, std::chrono::milliseconds(startTimeoutMs),
+                                             [] { return g_stall_started; });
+    return started ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_abortNativeStall(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    g_pending_stall_duration_ms = 0;
+    g_abort_stall = true;
+    g_state_cv.notify_all();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_waitForNativeStallCompletion(JNIEnv* /*env*/,
+                                                                             jclass /*clazz*/,
+                                                                             jint timeoutMs) {
+    std::unique_lock<std::mutex> lock(g_state_mutex);
+    const bool completed = g_state_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [] {
+        return g_stall_finished && g_post_stall_commands_drained;
+    });
+    return completed ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL Java_com_google_androidgamesdk_TestGameActivity_getWindowQueriesDuringStall(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jint>(g_window_queries_during_stall.load());
+}
+
+// The order of the values matches the constructor of TestGameActivity.WindowCommandCounts.
+JNIEXPORT jintArray JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_nativeGetWindowCommandCounts(JNIEnv* env,
+                                                                             jclass /*clazz*/) {
+    WindowCommandCounts counts;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        counts = g_window_command_counts;
+    }
+    const jint values[] = {
+            counts.init,
+            counts.term,
+            counts.resized,
+            counts.redraw_needed,
+            counts.with_null_window,
+            counts.resized_since_init,
+            counts.redraw_needed_since_init,
+    };
+    const jsize count = sizeof(values) / sizeof(values[0]);
+    jintArray result = env->NewIntArray(count);
+    env->SetIntArrayRegion(result, 0, count, values);
+    return result;
 }
 
 JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_configureDestroySyncUiWork(
@@ -326,8 +585,9 @@ Java_com_google_androidgamesdk_TestGameActivity_didNativeDestroyUiWorkComplete(J
 JNIEXPORT jboolean JNICALL Java_com_google_androidgamesdk_TestGameActivity_waitForNativeMainExit(
         JNIEnv* /*env*/, jclass /*clazz*/, jint timeoutMs) {
     std::unique_lock<std::mutex> lock(g_state_mutex);
-    const bool exited = g_state_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-                                            [] { return g_native_main_exited; });
+    const bool exited = g_state_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [] {
+        return g_active_android_main_count.load() == 0 && g_native_main_exited;
+    });
     return exited ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -407,6 +667,28 @@ Java_com_google_androidgamesdk_TestGameActivity_didDestroyTextInputProbeSucceed(
     return g_destroy_text_input_probe_ok.load() ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT void JNICALL Java_com_google_androidgamesdk_TestGameActivity_configureDestroyGate(
+        JNIEnv* /*env*/, jclass /*clazz*/, jboolean enabled) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    g_destroy_gate_enabled = (enabled == JNI_TRUE);
+    g_destroy_gate_entered = false;
+    g_destroy_gate_released = (enabled != JNI_TRUE);
+    g_destroy_probe_text_input = false;
+    g_destroy_expected_text.clear();
+    g_state_cv.notify_all();
+}
+
+JNIEXPORT jint JNICALL
+Java_com_google_androidgamesdk_TestGameActivity_getAndroidMainGenerationsEntered(JNIEnv* /*env*/,
+                                                                                 jclass /*clazz*/) {
+    return static_cast<jint>(g_android_main_generations_entered.load());
+}
+
+JNIEXPORT jint JNICALL Java_com_google_androidgamesdk_TestGameActivity_getMaxConcurrentAndroidMain(
+        JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jint>(g_max_concurrent_android_main.load());
+}
+
 JNIEXPORT jint JNICALL
 Java_com_google_androidgamesdk_TestGameActivity_getLastTrimMemoryLevel(JNIEnv* env, jclass clazz) {
     return last_trim_memory_level;
@@ -451,22 +733,32 @@ Java_com_google_androidgamesdk_TestGameActivity_getPinchScaleFactorAxisValue(JNI
 }
 
 void android_main(struct android_app* app) {
+    ActiveAndroidMainGuard main_guard;
     app->onAppCmd = handle_cmd;
     android_app_set_key_event_filter(app, key_event_filter);
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         g_current_app = app;
+        g_current_app_generation = main_guard.generation;
         g_has_window = (app->window != nullptr);
         g_is_resumed = (app->activityState == APP_CMD_RESUME);
         g_native_main_exited = false;
+        g_abort_stall = false;
         g_state_cv.notify_all();
     }
 
+    bool just_finished_stall = false;
     while (true) {
         int events = 0;
         struct android_poll_source* source = nullptr;
 
         int poll_timeout_ms = kLooperIdlePollTimeoutMs;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            if (g_pending_stall_duration_ms > 0 || just_finished_stall) {
+                poll_timeout_ms = 0;
+            }
+        }
 
         while (ALooper_pollOnce(poll_timeout_ms, nullptr, &events,
                                 reinterpret_cast<void**>(&source)) >= 0) {
@@ -485,6 +777,17 @@ void android_main(struct android_app* app) {
         }
 
         drain_input_buffers(app);
+
+        if (just_finished_stall) {
+            just_finished_stall = false;
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            g_post_stall_commands_drained = true;
+            g_state_cv.notify_all();
+        }
+
+        if (run_pending_game_loop_stall(app)) {
+            just_finished_stall = true;
+        }
 
         // A test can make android_main return here without APP_CMD_TERM_WINDOW, so that
         // app->window stays set, as in an application that leaves its main loop early.
