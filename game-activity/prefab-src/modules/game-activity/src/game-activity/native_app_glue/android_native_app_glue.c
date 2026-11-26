@@ -400,7 +400,9 @@ static void android_app_set_window(struct android_app* android_app, ANativeWindo
     if (window != NULL) {
         android_app_write_cmd(android_app, APP_CMD_INIT_WINDOW);
     }
-    while (android_app->window != android_app->pendingWindow) {
+    // The app thread sets `destroyed` when android_main returns. After that no thread adopts
+    // pendingWindow, so do not wait for it.
+    while (android_app->window != android_app->pendingWindow && !android_app->destroyed) {
         pthread_cond_wait(&android_app->cond, &android_app->mutex);
     }
     pthread_mutex_unlock(&android_app->mutex);
