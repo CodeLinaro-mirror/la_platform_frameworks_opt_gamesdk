@@ -1820,4 +1820,31 @@ TEST_F(SwappyCommonHostTest, Discrete60And120HzPanelSelects120HzHarmonicForTwent
     EXPECT_EQ(harness.swappy().getSwapDuration(), 41'666'665ns);
 }
 
+TEST_F(SwappyCommonHostTest, LongPauseRestartsSampleWindowWithoutSpuriousDownshift) {
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    ANativeWindow window{216};
+    harness.swappy().setANativeWindow(&window);
+
+    // Fill the 2 s sample window with steady on-time 60 FPS frames.
+    harness.runFrames(150, 4ms, 10ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+
+    // Pause longer than the 2 s sample window, then resume with normal work.
+    // Previously, eviction kept one pre-pause sample alongside the single
+    // resumed frame (which missed on CPU after the pause), giving a 50% miss
+    // rate and an immediate downshift below 60 FPS.
+    harness.clock().advanceBy(10s);
+    harness.runFrame(4ms, 10ms);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+
+    // Steady 60 FPS play after resume stays at 60 FPS as the fresh window fills.
+    harness.runFrames(150, 4ms, 10ms);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+
+    // Real sustained overload after the refill still downshifts normally.
+    harness.runFrames(150, 4ms, 24ms);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k60HzPeriod);
+}
+
 } // namespace

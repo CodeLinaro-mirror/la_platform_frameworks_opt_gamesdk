@@ -105,7 +105,9 @@ TEST(SwapIntervalLadderTest, MakeLadderInputCopiesEveryParameterThrough) {
     FrameDurations durations;
     FrameDurations::TimePoint now{};
     durations.add(FrameDuration(5ms, 0ms, false), now);
-    now += 2500ms;
+    now += 1s;
+    durations.add(FrameDuration(5ms, 0ms, false), now);
+    now += 1500ms;
     durations.add(FrameDuration(5ms, 0ms, false), now);
 
     const auto in = makeLadderInput(durations, k60Hz, 3ms, 40ms, false);

@@ -125,7 +125,15 @@ public:
     // spans between stored samples and will under-report the window if time
     // goes backwards. SwappyCommon reads the clock under mMutex, which gives
     // this ordering for free on the production path.
+    //
+    // A gap longer than FRAME_DURATION_SAMPLE_SECONDS between consecutive
+    // samples leaves no prior sample inside the current window, so the window
+    // restarts from the new sample rather than letting the eviction loop retain
+    // one stale pre-pause sample alongside it.
     void add(FrameDuration frameDuration, TimePoint now) {
+        if (!mFrames.empty() && now - mFrames.back().first > FRAME_DURATION_SAMPLE_SECONDS) {
+            clear();
+        }
         mFrames.push_back({now, frameDuration});
         mCpuTimeSum += frameDuration.getCpuTime();
         if (frameDuration.hasGpuTime()) {

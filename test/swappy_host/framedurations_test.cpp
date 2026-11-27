@@ -306,6 +306,7 @@ TEST(FrameDurationsTest, CompleteLastPipelinedFrameIgnoresCompletedUnpipelinedSa
     const TimePoint start{};
 
     durations.add(FrameDuration(8ms, 14ms, /*frameMissedDeadline=*/false), start);
+    durations.add(FrameDuration(8ms, 14ms, /*frameMissedDeadline=*/false), start + 1000ms);
     durations.add(FrameDuration(8ms, 14ms, /*frameMissedDeadline=*/false), start + 2001ms);
     ASSERT_TRUE(durations.hasEnoughSamples());
 
@@ -339,6 +340,7 @@ TEST(FrameDurationsTest, ClearMissesFittingBudgetRespectsPipelineModeOverlap) {
 
     // 14ms CPU + 14ms GPU + 1ms margin = 29ms when PipelineMode::Off, 15ms when PipelineMode::On.
     durations.add(FrameDuration(14ms, 14ms, /*miss=*/true), start);
+    durations.add(FrameDuration(14ms, 14ms, /*miss=*/true), start + 1000ms);
     durations.add(FrameDuration(14ms, 14ms, /*miss=*/true), start + 2001ms);
     ASSERT_TRUE(durations.hasEnoughSamples());
 
@@ -370,4 +372,74 @@ TEST(FrameDurationsTest, ClearMissesFittingBudgetUsesCompletedPipelinedGpuDurati
     // Loosening to 31ms resolves the 30ms GPU overrun.
     durations.clearMissesFittingBudget(31ms, PipelineMode::On);
     EXPECT_EQ(durations.getMissedFramePercent(), 0);
+}
+
+TEST(FrameDurationsTest, GapLongerThanWindowRestartsTheWindow) {
+    FrameDurations durations;
+    TimePoint now = feed(durations, TimePoint{}, 200, kFrame60Hz, 30ms, 12ms, /*miss=*/true);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+    ASSERT_EQ(durations.getMissedFramePercent(), 100);
+
+    // Pause longer than the 2 s sample window (measured from the last stored
+    // sample, which is one frame spacing behind `now`).
+    const TimePoint resume = now - kFrame60Hz + 2s + 1ns;
+    durations.add(FrameDuration(10ms, 4ms, /*miss=*/false), resume);
+
+    EXPECT_FALSE(durations.hasEnoughSamples());
+    EXPECT_EQ(durations.getAverageFrameTime().getTime(PipelineMode::On), 0ns);
+
+    // A second post-resume frame still does not qualify until a fresh 2 s span accumulates.
+    durations.add(FrameDuration(10ms, 4ms, /*miss=*/false), resume + kFrame60Hz);
+    EXPECT_FALSE(durations.hasEnoughSamples());
+
+    // Refilling past 2 s reflects only post-resume samples; no pre-pause sums or misses leak.
+    feed(durations, resume + 2 * kFrame60Hz, 130, kFrame60Hz, 10ms, 4ms, /*miss=*/false);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+    const FrameDuration average = durations.getAverageFrameTime();
+    EXPECT_EQ(average.getCpuTime(), 10ms);
+    EXPECT_EQ(average.getGpuTime(), 4ms);
+    EXPECT_EQ(durations.getMissedFramePercent(), 0);
+}
+
+TEST(FrameDurationsTest, GapOfExactlyTwoSecondsDoesNotRestartTheWindow) {
+    FrameDurations durations;
+    const TimePoint start{};
+
+    durations.add(FrameDuration(12ms, 0ns, /*miss=*/false), start);
+    durations.add(FrameDuration(12ms, 0ns, /*miss=*/false), start + 1s);
+    durations.add(FrameDuration(18ms, 0ns, /*miss=*/false), start + 3s);
+
+    ASSERT_TRUE(durations.hasEnoughSamples());
+    EXPECT_EQ(durations.getAverageFrameTime().getCpuTime(), 14ms);
+    EXPECT_EQ(durations.getMissedFramePercent(), 0);
+}
+
+TEST(FrameDurationsTest, PauseClearsCompletedPipelinedSampleBeforeNewFrame) {
+    FrameDurations durations;
+    const TimePoint start{};
+
+    durations.add(FrameDuration::withPendingGpu(6ms, /*cpuMissedDeadline=*/false), start);
+    EXPECT_FALSE(durations.completeLastPipelinedFrame(30ms, /*gpuMissedDeadline=*/false));
+    durations.add(FrameDuration::withPendingGpu(6ms, /*cpuMissedDeadline=*/false), start + 1000ms);
+    EXPECT_FALSE(durations.completeLastPipelinedFrame(30ms, /*gpuMissedDeadline=*/false));
+    durations.add(FrameDuration::withPendingGpu(6ms, /*cpuMissedDeadline=*/false), start + 2001ms);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+
+    // On resume after a 10 s pause, SwappyCommon completes the pre-pause pending
+    // frame before adding the resumed frame. The resumed add() must discard the
+    // stale pre-pause entry (and its completed 30 ms GPU miss) cleanly.
+    const TimePoint resume = start + 12001ms;
+    EXPECT_TRUE(durations.completeLastPipelinedFrame(30ms, /*gpuMissedDeadline=*/true));
+    durations.add(FrameDuration::withPendingGpu(100ms, /*cpuMissedDeadline=*/true), resume);
+    EXPECT_FALSE(durations.hasEnoughSamples());
+
+    EXPECT_FALSE(durations.completeLastPipelinedFrame(8ms, /*gpuMissedDeadline=*/false));
+    durations.add(FrameDuration::withPendingGpu(4ms, /*cpuMissedDeadline=*/false), resume + 1000ms);
+    EXPECT_FALSE(durations.completeLastPipelinedFrame(8ms, /*gpuMissedDeadline=*/false));
+    durations.add(FrameDuration::withPendingGpu(4ms, /*cpuMissedDeadline=*/false), resume + 2001ms);
+
+    ASSERT_TRUE(durations.hasEnoughSamples());
+    const FrameDuration average = durations.getAverageFrameTime();
+    EXPECT_EQ(average.getGpuTime(), 8ms);
+    EXPECT_EQ(durations.getMissedFramePercent(), 33);
 }
