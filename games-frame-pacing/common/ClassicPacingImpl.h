@@ -253,19 +253,29 @@ public:
                                             change.swapDuration, change.autoSwapIntervalThreshold,
                                             votableRefreshPeriods);
         } else {
-            if (change.swapDurationChanged || !swapIntervalValid ||
-                autoSwapInterval > bounds.ceiling || !mDisplayRateController.hasVoted()) {
-                vote = voteClampedRefreshPeriod(autoSwapInterval, bounds, change.swapDuration,
-                                                change.swapDuration,
-                                                change.autoSwapIntervalThreshold,
-                                                votableRefreshPeriods);
-            }
             const auto newPacedPeriod = change.newRefreshPeriod * autoSwapInterval;
             const bool budgetLoosened =
                     newPacedPeriod > oldPacedPeriod + DURATION_ROUNDING_MARGIN ||
                     currentPipelineMode == PipelineMode::Off;
             if (budgetLoosened) {
                 durations.clearMissesFittingBudget(newPacedPeriod, PipelineMode::On);
+            }
+            const bool floorOrRecoveryVote = change.swapDurationChanged || !swapIntervalValid ||
+                    autoSwapInterval > bounds.ceiling;
+            if (floorOrRecoveryVote || !mDisplayRateController.hasVoted()) {
+                std::chrono::nanoseconds voteTarget = change.swapDuration;
+                // On a window re-bind without a floor or recovery trigger, re-vote
+                // the active pacing target rather than kicking a downshifted panel
+                // back to the app floor.
+                if (!floorOrRecoveryVote && rememberedPipelineFrameTime != 0ns) {
+                    voteTarget = newPacedPeriod > 0ns
+                            ? std::min(rememberedPipelineFrameTime, newPacedPeriod)
+                            : rememberedPipelineFrameTime;
+                }
+                vote = voteClampedRefreshPeriod(autoSwapInterval, bounds, voteTarget,
+                                                change.swapDuration,
+                                                change.autoSwapIntervalThreshold,
+                                                votableRefreshPeriods);
             }
         }
 

@@ -155,7 +155,7 @@ TEST(ClassicPacingImplTest, DisplayTimingChangeUsesMeasuredPipelineFrameTimeAndI
     EXPECT_EQ(result.autoSwapInterval, 3);
     EXPECT_EQ(result.pipelineMode, PipelineMode::On);
     ASSERT_TRUE(result.vote.frameRateHz.has_value());
-    EXPECT_NEAR(*result.vote.frameRateHz, 120.0f, 0.05f);
+    EXPECT_NEAR(*result.vote.frameRateHz, 1e9f / 23'000'000.f, 0.05f);
     EXPECT_TRUE(durations.hasEnoughSamples());
 }
 
@@ -566,7 +566,8 @@ TEST(ClassicPacingImplTest, DisplayTimingChangePreservesActiveDownshiftWhenSampl
     EXPECT_FALSE(preservedResult.vote.emitted());
 
     // Rebinding an ANativeWindow rearms the per-window vote without dropping the
-    // remembered frame-time hint (matching live FrameDurations across window swaps).
+    // remembered frame-time hint (matching live FrameDurations across window swaps)
+    // and re-votes the active downshifted target rather than snapping back to 60 Hz.
     pacing.onWindowChanged();
     const TimingChange windowAttach{
             .oldRefreshPeriod = k60Hz,
@@ -578,7 +579,7 @@ TEST(ClassicPacingImplTest, DisplayTimingChangePreservesActiveDownshiftWhenSampl
                                            kSetFrameRateVotable);
     EXPECT_EQ(windowResult.autoSwapInterval, 3);
     ASSERT_TRUE(windowResult.vote.frameRateHz.has_value());
-    EXPECT_NEAR(*windowResult.vote.frameRateHz, 60.0f, 0.05f);
+    EXPECT_NEAR(*windowResult.vote.frameRateHz, 2e9f / 39'000'000.f, 0.05f);
 
     // Startup from a slow 30Hz mode with no prior config change adopts the 60Hz
     // floor (interval 1) instead of carrying 33.3ms onto the 60Hz panel.
@@ -982,4 +983,126 @@ TEST(ClassicPacingImplTest, TimingChangeAfterLadderDownshiftKeepsFrameMarginOfRe
                                                                },
                                                                kSetFrameRateVotable);
     EXPECT_EQ(result.autoSwapInterval, 3);
+}
+
+TEST(ClassicPacingImplTest, WindowRebindWhileDownshiftedRevotesActiveTargetInsteadOfAppFloor) {
+    // Live samples downshifted at 40 Hz (24 ms work -> 25 ms hint): rebinding
+    // a window holds 40 Hz instead of voting the 60 Hz app floor.
+    ClassicPacingImplementation downshiftedPacing;
+    FrameDurations downshiftedDurations;
+    feed(downshiftedDurations, TimePoint{}, kFramesToFillWindow, k40Hz, 24ms);
+    ASSERT_TRUE(
+            downshiftedPacing.voteRefreshPeriod(k40Hz, k60Hz, kSetFrameRateVotable).emitted());
+
+    downshiftedPacing.onWindowChanged();
+    const PacingResult downshiftedRebind =
+            downshiftedPacing.onDisplayTimingsChanged(1, PipelineMode::On, downshiftedDurations,
+                                                      TimingChange{
+                                                              .oldRefreshPeriod = k40Hz,
+                                                              .newRefreshPeriod = k40Hz,
+                                                              .swapDuration = k60Hz,
+                                                      },
+                                                      kSetFrameRateVotable);
+    EXPECT_EQ(downshiftedRebind.autoSwapInterval, 1);
+    ASSERT_TRUE(downshiftedRebind.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*downshiftedRebind.vote.frameRateHz, 40.0f, 0.05f);
+
+    // Live samples meeting healthy 60 FPS on 60 Hz (16.2 ms work -> 17.2 ms hint):
+    // capping at the active paced period keeps the rebind vote at 60 Hz.
+    ClassicPacingImplementation steadyPacing;
+    FrameDurations steadyDurations;
+    feed(steadyDurations, TimePoint{}, kFramesToFillWindow, k60Hz, 16'200us);
+    ASSERT_TRUE(steadyPacing.voteRefreshPeriod(k60Hz, k60Hz, kSetFrameRateVotable).emitted());
+
+    steadyPacing.onWindowChanged();
+    const PacingResult steadyRebind =
+            steadyPacing.onDisplayTimingsChanged(1, PipelineMode::On, steadyDurations,
+                                                 TimingChange{
+                                                         .oldRefreshPeriod = k60Hz,
+                                                         .newRefreshPeriod = k60Hz,
+                                                         .swapDuration = k60Hz,
+                                                 },
+                                                 kSetFrameRateVotable);
+    EXPECT_EQ(steadyRebind.autoSwapInterval, 1);
+    ASSERT_TRUE(steadyRebind.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*steadyRebind.vote.frameRateHz, 60.0f, 0.05f);
+
+    // Remembered cleared hint during the 2 s refill after a downshift on discrete
+    // {60, 120} Hz: rebinding keeps the 120 Hz harmonic vote (5 * 8.33 ms = 41.67 ms)
+    // instead of voting back to 60 Hz.
+    const RefreshPeriodMap discretePeriods = makePhysical60And120HzPeriods();
+    const VotableRefreshPeriods discreteVotable{
+            .periods = &discretePeriods,
+            .usesSetFrameRate = true,
+    };
+    ClassicPacingImplementation refillPacing;
+    FrameDurations refillDurations;
+    feed(refillDurations, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
+    const PacingResult downshift =
+            refillPacing.updateSwapInterval(1, PipelineMode::On, refillDurations, k60Hz, k60Hz,
+                                            50ms, true, discreteVotable);
+    ASSERT_TRUE(downshift.configChanged);
+    ASSERT_EQ(downshift.autoSwapInterval, 3);
+    ASSERT_FALSE(refillDurations.hasEnoughSamples());
+
+    refillPacing.onWindowChanged();
+    const PacingResult refillRebind =
+            refillPacing.onDisplayTimingsChanged(downshift.autoSwapInterval, downshift.pipelineMode,
+                                                 refillDurations,
+                                                 TimingChange{
+                                                         .oldRefreshPeriod = k60Hz,
+                                                         .newRefreshPeriod = k60Hz,
+                                                         .swapDuration = k60Hz,
+                                                 },
+                                                 discreteVotable);
+    EXPECT_EQ(refillRebind.autoSwapInterval, 3);
+    ASSERT_TRUE(refillRebind.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*refillRebind.vote.frameRateHz, 120.0f, 0.05f);
+}
+
+TEST(ClassicPacingImplTest, WindowRebindWithSwapDurationChangeStillVotesNewAppFloor) {
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    feed(durations, TimePoint{}, kFramesToFillWindow, k40Hz, 22ms);
+    ASSERT_TRUE(pacing.voteRefreshPeriod(k40Hz, k60Hz, kSetFrameRateVotable).emitted());
+
+    pacing.onWindowChanged();
+    const PacingResult rebind = pacing.onDisplayTimingsChanged(1, PipelineMode::On, durations,
+                                                               TimingChange{
+                                                                       .oldRefreshPeriod = k40Hz,
+                                                                       .newRefreshPeriod = k40Hz,
+                                                                       .swapDuration = k30Hz,
+                                                                       .swapDurationChanged = true,
+                                                               },
+                                                               kSetFrameRateVotable);
+    EXPECT_FALSE(durations.hasEnoughSamples());
+    ASSERT_TRUE(rebind.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*rebind.vote.frameRateHz, 30.0f, 0.05f);
+}
+
+TEST(ClassicPacingImplTest, WindowRebindWithFloorUndercutStillVotesAppFloor) {
+    // 5 ms of work under a 60 FPS floor on 90 Hz sizes interval 1 (11.1 ms),
+    // which undercuts the floor, so the rebind votes the 60 Hz floor rather than
+    // the 22.2 ms paced target (45 Hz).
+    constexpr nanoseconds k90Hz = 11'111'111ns;
+    RefreshPeriodMap periods;
+    insertRefreshPeriod(periods, k90Hz, 1);
+    insertRefreshPeriod(periods, k60Hz, 2);
+    const VotableRefreshPeriods votable{.periods = &periods, .usesSetFrameRate = true};
+    ClassicPacingImplementation pacing;
+    FrameDurations durations;
+    const TimePoint next = feed(durations, TimePoint{}, kFramesToFillWindow, k60Hz, 5ms);
+    feed(durations, next, 5, k60Hz, 5ms, 0ns, /*miss=*/true);
+
+    pacing.onWindowChanged();
+    const PacingResult rebind = pacing.onDisplayTimingsChanged(2, PipelineMode::On, durations,
+                                                               TimingChange{
+                                                                       .oldRefreshPeriod = k90Hz,
+                                                                       .newRefreshPeriod = k90Hz,
+                                                                       .swapDuration = k60Hz,
+                                                               },
+                                                               votable);
+    EXPECT_EQ(rebind.autoSwapInterval, 2);
+    ASSERT_TRUE(rebind.vote.frameRateHz.has_value());
+    EXPECT_NEAR(*rebind.vote.frameRateHz, 60.0f, 0.05f);
 }

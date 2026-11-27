@@ -1951,4 +1951,51 @@ TEST_F(SwappyCommonHostTest, PassiveRefreshSwitchesKeep60FpsForFramesWithinFrame
     EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
 }
 
+TEST_F(SwappyCommonHostTest, WindowRebindWhileDownshiftedKeepsPanelAtDownshiftedRate) {
+    // Rebinding an ANativeWindow clears the per-window vote state. Previously,
+    // onDisplayTimingsChanged() voted the 60 Hz app floor whenever !hasVoted(),
+    // kicking an actively downshifted 40 Hz panel straight back to 60 Hz.
+    constexpr auto k40HzPeriod = 25'000'000ns;
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s},
+                                   DisplayPanelModel::teDivisor240Hz());
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    ANativeWindow window1{217};
+    harness.swappy().setANativeWindow(&window1);
+
+    const auto runFrames = [&](int frameCount) {
+        int switchesTo60Hz = 0;
+        for (int i = 0; i < frameCount; ++i) {
+            const auto periodBefore = harness.displayPeriod();
+            harness.runFrame(24ms, 2ms);
+            if (periodBefore != k60HzPeriod && harness.displayPeriod() == k60HzPeriod) {
+                ++switchesTo60Hz;
+            }
+        }
+        return switchesTo60Hz;
+    };
+    // Rebind right after the ladder's first downshift, while the sample window
+    // refills and updateSwapInterval() has nothing to vote with, so window2's
+    // first vote comes from onDisplayTimingsChanged(). It must keep the
+    // downshifted 40 Hz target rather than kicking the panel back to 60 Hz.
+    for (int i = 0; i < 400 && harness.swappy().getSwapDuration() == k60HzPeriod; ++i) {
+        harness.runFrame(24ms, 2ms);
+    }
+    ASSERT_NE(harness.swappy().getSwapDuration(), k60HzPeriod);
+    ANativeWindow window2{218};
+    harness.swappy().setANativeWindow(&window2);
+    EXPECT_EQ(runFrames(120), 0);
+    EXPECT_EQ(harness.displayPeriod(), k40HzPeriod);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k40HzPeriod);
+
+    const auto snapshot = snapshotPlatformState(*harness.platformState());
+    std::vector<float> window2Votes;
+    for (const auto& [window, hz] : snapshot.frameRateVotes) {
+        if (window == &window2) {
+            window2Votes.push_back(hz);
+        }
+    }
+    ASSERT_FALSE(window2Votes.empty());
+    EXPECT_NEAR(window2Votes.front(), 40.0f, 0.05f);
+    EXPECT_NEAR(window2Votes.back(), 40.0f, 0.05f);
+}
 } // namespace
