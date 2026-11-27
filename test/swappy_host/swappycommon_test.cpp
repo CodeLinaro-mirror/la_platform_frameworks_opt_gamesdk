@@ -1998,4 +1998,62 @@ TEST_F(SwappyCommonHostTest, WindowRebindWhileDownshiftedKeepsPanelAtDownshifted
     EXPECT_NEAR(window2Votes.front(), 40.0f, 0.05f);
     EXPECT_NEAR(window2Votes.back(), 40.0f, 0.05f);
 }
+
+TEST_F(SwappyCommonHostTest, TogglingAutoSwapIntervalClearsStaleSamplesWithoutTimingChange) {
+    // Disabling auto swap interval and later re-enabling it without any display
+    // timing change must discard samples collected while auto mode was off, so
+    // the first frame back in auto mode does not immediately downshift on stale
+    // manual-mode misses.
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    harness.runFrames(150, 4ms, 4ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+
+    harness.swappy().setAutoSwapInterval(false);
+    harness.runFrames(150, 4ms, 24ms);
+    ASSERT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+
+    harness.swappy().setAutoSwapInterval(true);
+    harness.runFrames(10, 4ms, 4ms);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+
+    harness.runFrames(150, 4ms, 4ms);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
+}
+
+TEST_F(SwappyCommonHostTest,
+       TogglingAutoSwapIntervalForgetsRememberedClearedHintWithoutTimingChange) {
+    // After a ladder downshift stores a remembered cleared frame-time hint,
+    // toggling auto swap interval off and back on forgets that hint even when
+    // no display timing update runs while auto mode is disabled.
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    for (int i = 0; i < 150 && harness.swappy().getSwapDuration() != 3 * k60HzPeriod; ++i) {
+        harness.runFrame(4ms, 38ms);
+    }
+    ASSERT_EQ(harness.swappy().getSwapDuration(), 3 * k60HzPeriod);
+
+    harness.swappy().setAutoSwapInterval(false);
+    harness.swappy().setAutoSwapInterval(true);
+
+    // A passive switch to 120 Hz during the refill adopts the 60 FPS app floor
+    // (2 * 8.33 ms) rather than carrying over the pre-toggle 39 ms hint (5 * 8.33 ms).
+    harness.triggerPassiveDisplayRateChange(k120HzPeriod);
+    harness.runFrames(2, 4ms, 4ms);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k120HzPeriod);
+}
+
+TEST_F(SwappyCommonHostTest, RedundantSetAutoSwapIntervalCallDoesNotClearSampleWindow) {
+    // Calling setAutoSwapInterval(true) when already enabled is a no-op and must
+    // not starve the 2 s sample window.
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+
+    for (int i = 0; i < 150; ++i) {
+        harness.swappy().setAutoSwapInterval(true);
+        harness.runFrame(4ms, 24ms);
+    }
+    EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k60HzPeriod);
+}
+
 } // namespace

@@ -68,6 +68,10 @@ public:
     // Resets per-window frame-rate vote state when a new ANativeWindow is bound.
     virtual void onWindowChanged() = 0;
 
+    // Clears sample history and remembered pacing state when auto swap interval
+    // mode is toggled on or off.
+    virtual void onAutoSwapIntervalChanged(FrameDurations& durations) = 0;
+
     // Evaluates a direct refresh-period vote (such as on frame-pacing reset).
     [[nodiscard]] virtual RefreshRateVote voteRefreshPeriod(
             std::chrono::nanoseconds targetPeriod, std::chrono::nanoseconds minSwapDuration,

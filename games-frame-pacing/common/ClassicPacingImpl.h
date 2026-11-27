@@ -42,6 +42,10 @@ public:
         mDisplayRateController.onWindowChanged();
     }
 
+    void onAutoSwapIntervalChanged(FrameDurations& durations) override {
+        forgetSamples(durations);
+    }
+
     RefreshRateVote voteRefreshPeriod(
             std::chrono::nanoseconds targetPeriod, std::chrono::nanoseconds minSwapDuration,
             const VotableRefreshPeriods& votableRefreshPeriods = {}) override {

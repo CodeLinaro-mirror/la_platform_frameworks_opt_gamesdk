@@ -575,7 +575,11 @@ void SwappyCommon::swapIntervalChangedCallbacks() {
 
 void SwappyCommon::setAutoSwapInterval(bool enabled) {
     std::lock_guard<std::mutex> lock(mMutex);
+    if (mAutoSwapIntervalEnabled == enabled) {
+        return;
+    }
     mAutoSwapIntervalEnabled = enabled;
+    mPacingImpl->onAutoSwapIntervalChanged(mFrameDurations);
 
     // non pipeline mode is not supported when auto mode is disabled
     if (!enabled) {
