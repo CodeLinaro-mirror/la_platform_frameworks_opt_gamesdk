@@ -44,6 +44,8 @@ TEST(SwappyTraceOffHostTest, AllSwappyTraceMacrosCompileOutWithZeroSizeAndZeroSi
     SWAPPY_TRACE_SETTINGS(holder.mTraceSession, ++sideEffects);
     SWAPPY_TRACE_WORK_TIMES(++sideEffects, ++sideEffects);
     SWAPPY_TRACE_WAKE_ERROR(++sideEffects);
+    SWAPPY_TRACE_PACING_DECISION(++sideEffects, ++sideEffects, ++sideEffects, ++sideEffects);
+    SWAPPY_TRACE_LADDER_WINDOW(++sideEffects);
     SWAPPY_TRACE_PRESENT_TARGET(++sideEffects, ++sideEffects, ++sideEffects,
                                 swappy::TraceBackend::GL);
     SWAPPY_TRACE_PRESENT_ACTUAL(++sideEffects, ++sideEffects, ++sideEffects, ++sideEffects,

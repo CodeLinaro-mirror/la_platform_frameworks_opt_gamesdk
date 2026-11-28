@@ -36,6 +36,7 @@
 #include "FrameDurations.h"
 #include "PacingImplementation.h"
 #include "SwapIntervalLadder.h"
+#include "SwappyTrace.h"
 
 namespace swappy {
 
@@ -120,6 +121,8 @@ public:
                     .configChanged = false,
             };
         }
+
+        SWAPPY_TRACE_LADDER_WINDOW(input->missedFramesPercent);
 
         const LadderState current = {currentSwapInterval, currentPipelineMode};
         const LadderDecision decision = decideSwapInterval(current, *input);

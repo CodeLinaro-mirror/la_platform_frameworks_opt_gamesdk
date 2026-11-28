@@ -224,6 +224,15 @@ bool SwappyCommon::waitForNextFrame(const SwapHandlers& h) {
             }
         }
         recordFrameSample(cpuTime, gpuTime, localPipelineMode, frameMissed, previousFrameMissed);
+        SWAPPY_TRACE_PACING_DECISION(frameMissed, previousFrameMissed,
+                                     (cpuMissed ? kTracePacingCpuMissed : 0) |
+                                             (fenceWaitMissed ? kTracePacingFenceWaitMissed : 0) |
+                                             (!previousFrameMissed
+                                                      ? 0
+                                                      : (fenceWaitMissed
+                                                                 ? kTracePacingPreviousByFenceWait
+                                                                 : kTracePacingPreviousByGpuTime)),
+                                     lateFrames);
     }
 
     SWAPPY_TRACE_WORK_TIMES(cpuTime, gpuTime);

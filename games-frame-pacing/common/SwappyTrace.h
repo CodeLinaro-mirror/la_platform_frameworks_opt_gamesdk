@@ -16,12 +16,52 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "Trace.h"
 
 namespace swappy {
 
 // Graphics backend that emits a Swappy.Target or Swappy.Actual trace event.
 enum class TraceBackend { GL, Vulkan };
+
+// Bit layout of the "Swappy.PacingDecision" counter. SwappyCommon emits one
+// sample for each frame that it adds to the frame-duration window, at the
+// recordFrameSample() call in waitForNextFrame(). The layout is the same in all
+// pacing implementations. A bit that an implementation does not compute stays
+// 0.
+//   bit 0      frameMissed: miss mark recorded for this frame.
+//   bit 1      previousFrameMissed: miss mark charged to the previous
+//              pipelined frame.
+//   bit 2      cpuMissed: the CPU work ended after the target frame.
+//   bit 3      fenceWaitMissed: the GPU fence wait gave lateFrames > 0.
+//   bit 4      previousFrameMissed was set by the fence-wait rule.
+//   bit 5      previousFrameMissed was set by the GPU-time rule (late CPU and
+//              GPU time longer than the frame budget).
+//   bit 6      waitedOnGpuFence: the frame blocked on the previous GPU fence.
+//   bit 7      previousGpuOverranDeadline.
+//   bit 8      cpuOverranTargetWake.
+//   bit 9      cpuOverranSwapDeadline.
+//   bits 16-31 lateFrames, saturated to 0xFFFF.
+// SQL example: (value & 1) is frameMissed, (value >> 16) is lateFrames.
+inline constexpr int64_t kTracePacingFrameMissed = int64_t{1} << 0;
+inline constexpr int64_t kTracePacingPreviousFrameMissed = int64_t{1} << 1;
+inline constexpr int64_t kTracePacingCpuMissed = int64_t{1} << 2;
+inline constexpr int64_t kTracePacingFenceWaitMissed = int64_t{1} << 3;
+inline constexpr int64_t kTracePacingPreviousByFenceWait = int64_t{1} << 4;
+inline constexpr int64_t kTracePacingPreviousByGpuTime = int64_t{1} << 5;
+inline constexpr int64_t kTracePacingWaitedOnGpuFence = int64_t{1} << 6;
+inline constexpr int64_t kTracePacingPreviousGpuOverranDeadline = int64_t{1} << 7;
+inline constexpr int64_t kTracePacingCpuOverranTargetWake = int64_t{1} << 8;
+inline constexpr int64_t kTracePacingCpuOverranSwapDeadline = int64_t{1} << 9;
+inline constexpr int kTracePacingLateFramesShift = 16;
+inline constexpr int64_t kTracePacingLateFramesMax = 0xFFFF;
+
+// The "Swappy.LadderMissedPercent" counter gets one sample for each
+// swap-interval ladder evaluation: the missed-frames percent (0 to 100) of the
+// frame-duration window that the ladder reads. No sample is emitted while the
+// window does not have enough samples, because the ladder then makes no
+// decision.
 
 } // namespace swappy
 
@@ -30,6 +70,10 @@ enum class TraceBackend { GL, Vulkan };
 #define SWAPPY_TRACE_SETTINGS(swappy_p_session, swappy_p_snapshotExpr) ((void)0)
 #define SWAPPY_TRACE_WORK_TIMES(swappy_p_cpuNs, swappy_p_gpuNs) ((void)0)
 #define SWAPPY_TRACE_WAKE_ERROR(swappy_p_wakeErrorNs) ((void)0)
+#define SWAPPY_TRACE_PACING_DECISION(swappy_p_frameMissed, swappy_p_previousFrameMissed, \
+                                     swappy_p_reasonBits, swappy_p_lateFrames)           \
+    ((void)0)
+#define SWAPPY_TRACE_LADDER_WINDOW(swappy_p_missedPercent) ((void)0)
 #define SWAPPY_TRACE_PRESENT_TARGET(swappy_p_frameId, swappy_p_targetTp, swappy_p_swapInterval, \
                                     swappy_p_backend)                                           \
     ((void)0)
@@ -143,6 +187,22 @@ inline void traceWorkTimes(std::chrono::nanoseconds cpuTime, std::chrono::nanose
         TRACE_INT("Swappy.GpuTimeUs",
                   std::chrono::duration_cast<std::chrono::microseconds>(gpuTime).count());
     }
+}
+
+// swappy_p_reasonBits carries bits 2-9 of the Swappy.PacingDecision layout.
+inline void tracePacingDecision(bool frameMissed, bool previousFrameMissed, int64_t reasonBits,
+                                int64_t lateFrames) {
+    const int64_t late = lateFrames < 0
+            ? 0
+            : (lateFrames > kTracePacingLateFramesMax ? kTracePacingLateFramesMax : lateFrames);
+    TRACE_INT("Swappy.PacingDecision",
+              (frameMissed ? kTracePacingFrameMissed : 0) |
+                      (previousFrameMissed ? kTracePacingPreviousFrameMissed : 0) | reasonBits |
+                      (late << kTracePacingLateFramesShift));
+}
+
+inline void traceLadderWindow(int missedPercent) {
+    TRACE_INT("Swappy.LadderMissedPercent", static_cast<int64_t>(missedPercent));
 }
 
 inline void traceWakeError(std::chrono::nanoseconds wakeError) {
@@ -261,6 +321,22 @@ inline void tracePresentActual(uint64_t frameId, int64_t actualNs, int64_t desir
         if (TRACE_ENABLED()) {                                \
             ::swappy::traceWakeError((swappy_p_wakeErrorNs)); \
         }                                                     \
+    } while (0)
+
+#define SWAPPY_TRACE_PACING_DECISION(swappy_p_frameMissed, swappy_p_previousFrameMissed,          \
+                                     swappy_p_reasonBits, swappy_p_lateFrames)                    \
+    do {                                                                                          \
+        if (TRACE_ENABLED()) {                                                                    \
+            ::swappy::tracePacingDecision((swappy_p_frameMissed), (swappy_p_previousFrameMissed), \
+                                          (swappy_p_reasonBits), (swappy_p_lateFrames));          \
+        }                                                                                         \
+    } while (0)
+
+#define SWAPPY_TRACE_LADDER_WINDOW(swappy_p_missedPercent)         \
+    do {                                                           \
+        if (TRACE_ENABLED()) {                                     \
+            ::swappy::traceLadderWindow((swappy_p_missedPercent)); \
+        }                                                          \
     } while (0)
 
 #define SWAPPY_TRACE_PRESENT_TARGET(swappy_p_frameId, swappy_p_targetTp, swappy_p_swapInterval, \

@@ -595,6 +595,76 @@ TEST_F(SwappyCommonTraceHostTest, WaitForNextFrameEmitsGpuFenceWaitWhenBlockingW
     expectBalancedTraceScopes();
 }
 
+TEST_F(SwappyCommonTraceHostTest, WaitForNextFrameEmitsPacingDecisionForFenceWaitMiss) {
+    ScopedMockTrace mockTrace(true);
+    SwappyTraceHarness harness(makeTestSwappySettings(k60HzPeriod), Clock::time_point{1s});
+    harness.runFrame(2ms, 2ms);
+
+    // An on-time frame sets no miss mark and no reason bit.
+    harness.clock().advanceBy(3ms);
+    const size_t onTimeCounterStart = RecordedTraceCallbacks::countersSnapshot().size();
+    harness.swappy().onPreSwap(readySwapHandlers(2ms));
+    EXPECT_EQ(filterCounterValues(sliceCountersFrom(onTimeCounterStart), "Swappy.PacingDecision"),
+              std::vector<int64_t>{0});
+    harness.clock().advanceBy(500us);
+    harness.swappy().onPostSwap(readySwapHandlers(2ms));
+
+    // The previous frame's GPU fence stays open for two refresh periods.
+    int pollCount = 0;
+    const SwappyCommon::SwapHandlers slipTwiceHandlers{
+            .lastFrameIsComplete = [&pollCount] { return ++pollCount >= 3; },
+            .getPrevFrameGpuTime = [] { return 11500us; },
+    };
+    harness.clock().advanceBy(3ms);
+    const size_t counterStart = RecordedTraceCallbacks::countersSnapshot().size();
+    harness.swappy().onPreSwap(slipTwiceHandlers);
+    const auto decisions =
+            filterCounterValues(sliceCountersFrom(counterStart), "Swappy.PacingDecision");
+    harness.clock().advanceBy(500us);
+    harness.swappy().onPostSwap(slipTwiceHandlers);
+
+    // Pipeline mode is on, so the fence wait charges the previous frame.
+    ASSERT_EQ(decisions.size(), 1u);
+    const int64_t decision = decisions[0];
+    EXPECT_EQ(decision & swappy::kTracePacingFrameMissed, 0);
+    EXPECT_NE(decision & swappy::kTracePacingPreviousFrameMissed, 0);
+    EXPECT_EQ(decision & swappy::kTracePacingCpuMissed, 0);
+    EXPECT_NE(decision & swappy::kTracePacingFenceWaitMissed, 0);
+    EXPECT_NE(decision & swappy::kTracePacingPreviousByFenceWait, 0);
+    EXPECT_EQ(decision & swappy::kTracePacingPreviousByGpuTime, 0);
+    EXPECT_EQ(decision >> swappy::kTracePacingLateFramesShift, 2);
+}
+
+TEST_F(SwappyCommonTraceHostTest, UpdateSwapIntervalEmitsLadderMissedPercent) {
+    ScopedMockTrace mockTrace(true);
+    SwappyTraceHarness harness(makeTestSwappySettings(k60HzPeriod), Clock::time_point{1s});
+
+    // The ladder makes no decision while the window is too short.
+    const size_t shortWindowStart = RecordedTraceCallbacks::countersSnapshot().size();
+    harness.runFrames(3, 2ms, 2ms);
+    EXPECT_TRUE(
+            filterCounterValues(sliceCountersFrom(shortWindowStart), "Swappy.LadderMissedPercent")
+                    .empty());
+
+    // On-time frames give 0 percent after the window has enough samples.
+    const size_t fullWindowStart = RecordedTraceCallbacks::countersSnapshot().size();
+    harness.runFrames(150, 2ms, 2ms);
+    const auto fullWindow =
+            filterCounterValues(sliceCountersFrom(fullWindowStart), "Swappy.LadderMissedPercent");
+    ASSERT_FALSE(fullWindow.empty());
+    EXPECT_EQ(std::count(fullWindow.begin(), fullWindow.end(), 0),
+              static_cast<std::ptrdiff_t>(fullWindow.size()));
+
+    // A frame that ends its CPU work late adds a miss mark to the window.
+    const size_t missWindowStart = RecordedTraceCallbacks::countersSnapshot().size();
+    harness.runFrame(40ms, 2ms);
+    harness.runFrames(150, 2ms, 2ms);
+    const auto missWindow =
+            filterCounterValues(sliceCountersFrom(missWindowStart), "Swappy.LadderMissedPercent");
+    ASSERT_FALSE(missWindow.empty());
+    EXPECT_GT(*std::max_element(missWindow.begin(), missWindow.end()), 0);
+}
+
 TEST_F(SwappyCommonTraceHostTest, WaitForNextFrameOmitsGpuTimeWhenZeroOrIncompleteNonBlocking) {
     ScopedMockTrace mockTrace(true);
     SwappyTraceHarness harness(makeTestSwappySettings(k60HzPeriod), Clock::time_point{1s});
