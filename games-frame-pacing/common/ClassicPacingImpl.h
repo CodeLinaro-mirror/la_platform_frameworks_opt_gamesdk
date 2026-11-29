@@ -244,9 +244,10 @@ public:
             }
         }
 
+        const auto floorTolerance =
+                std::max(DURATION_ROUNDING_MARGIN, swapIntervalRoundingMargin(change.swapDuration));
         const bool swapIntervalValid =
-                change.newRefreshPeriod * autoSwapInterval + DURATION_ROUNDING_MARGIN >=
-                change.swapDuration;
+                change.newRefreshPeriod * autoSwapInterval + floorTolerance >= change.swapDuration;
         const AutoSwapBounds bounds = autoSwapBounds(change.newRefreshPeriod, change.swapDuration,
                                                      change.autoSwapIntervalThreshold);
         autoSwapInterval = bounds.clamp(swapIntervalValid ? autoSwapInterval : bounds.floor);
@@ -321,8 +322,8 @@ private:
             return std::nullopt;
         }
         // Round to the nearest multiple: calculateSwapInterval() rounds up once
-        // the remainder passes REFRESH_RATE_MARGIN, which would reject paced
-        // periods up to DURATION_ROUNDING_MARGIN above a multiple.
+        // the remainder passes swapIntervalRoundingMargin(), which would reject
+        // paced periods up to DURATION_ROUNDING_MARGIN above a multiple.
         const int64_t interval = (pacedPeriod + refreshPeriod / 2) / refreshPeriod;
         if (interval < 1 || interval > INT32_MAX ||
             std::chrono::abs(refreshPeriod * interval - pacedPeriod) > DURATION_ROUNDING_MARGIN) {

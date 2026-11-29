@@ -330,14 +330,16 @@ TEST(SwapIntervalLadderTest, HeadroomCollapsesTheIntervalInOneStep) {
 // `swapDuration <= refreshPeriod * (interval - 1) + DURATION_ROUNDING_MARGIN`,
 // non-strict, so a request landing exactly on the boundary still descends.
 TEST(SwapIntervalLadderTest, SwapFasterFloorIsInclusiveOfTheRoundingMargin) {
-    const nanoseconds boundary = k60Hz + DURATION_ROUNDING_MARGIN;
+    const nanoseconds margin =
+            std::max(DURATION_ROUNDING_MARGIN, swapIntervalRoundingMargin(k60Hz));
+    const nanoseconds boundary = k60Hz + margin;
 
     LadderInput justAllowed = input(5ms, 0ms, 0);
     justAllowed.swapDuration = boundary;
     EXPECT_EQ(decideSwapInterval(state(2, PipelineMode::On), justAllowed).next.autoSwapInterval, 1);
 
     LadderInput justBlocked = input(5ms, 0ms, 0);
-    justBlocked.swapDuration = boundary + 1ns;
+    justBlocked.swapDuration = boundary + 100ns;
     EXPECT_EQ(decideSwapInterval(state(2, PipelineMode::On), justBlocked).next.autoSwapInterval, 2);
 }
 
@@ -449,10 +451,36 @@ TEST(SwapIntervalLadderTest, CalculateSwapIntervalRoundsUpBeyondTheRefreshRateMa
     EXPECT_EQ(calculateSwapInterval(k60Hz, k60Hz), 1);
     EXPECT_EQ(calculateSwapInterval(k60Hz * 2, k60Hz), 2);
 
-    // The margin is exclusive: a remainder of exactly REFRESH_RATE_MARGIN is
-    // absorbed, one nanosecond more is not.
-    EXPECT_EQ(calculateSwapInterval(k60Hz + REFRESH_RATE_MARGIN, k60Hz), 1);
-    EXPECT_EQ(calculateSwapInterval(k60Hz + REFRESH_RATE_MARGIN + 1ns, k60Hz), 2);
+    // Absorbs up to swapIntervalRoundingMargin(frameTime) above a multiple.
+    const nanoseconds margin = swapIntervalRoundingMargin(k60Hz);
+    EXPECT_EQ(calculateSwapInterval(k60Hz + margin, k60Hz), 1);
+    EXPECT_EQ(calculateSwapInterval(k60Hz + margin + 100ns, k60Hz), 2);
+}
+
+TEST(SwapIntervalLadderTest, CalculateSwapIntervalAbsorbsNtscPulldownFloors) {
+    constexpr nanoseconds k120Hz = 8333333ns;
+    constexpr nanoseconds kNtsc5994 = 16683350ns;
+    constexpr nanoseconds kNtsc2997 = 33366700ns;
+
+    EXPECT_EQ(calculateSwapInterval(kNtsc5994, k60Hz), 1);
+    EXPECT_EQ(calculateSwapInterval(kNtsc5994, k120Hz), 2);
+    EXPECT_EQ(calculateSwapInterval(kNtsc2997, k60Hz), 2);
+    EXPECT_EQ(calculateSwapInterval(25ms, k60Hz), 2);
+    EXPECT_EQ(calculateSwapInterval(17ms, k60Hz), 2);
+}
+
+TEST(SwapIntervalLadderTest, SwapFasterRecoversTo60HzWithNtscFloor) {
+    constexpr nanoseconds kNtsc5994 = 16683350ns;
+    LadderInput input;
+    input.refreshPeriod = k60Hz;
+    input.swapDuration = kNtsc5994;
+    input.averageFrameTime = FrameDuration(3ms, 0ns, false);
+    input.missedFramesPercent = 0;
+
+    const LadderDecision decision = decideSwapInterval({2, PipelineMode::On}, input);
+    EXPECT_EQ(decision.action, LadderAction::SwapFaster);
+    EXPECT_TRUE(decision.configChanged);
+    EXPECT_EQ(decision.next.autoSwapInterval, 1);
 }
 
 // A frame time shorter than a single refresh period short-circuits to 1 rather

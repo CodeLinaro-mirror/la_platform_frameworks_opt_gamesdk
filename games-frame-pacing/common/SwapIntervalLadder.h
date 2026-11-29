@@ -57,6 +57,18 @@ inline constexpr int FRAME_DROP_THRESHOLD = 10; // 10%
 // refresh period.
 inline constexpr std::chrono::nanoseconds REFRESH_RATE_MARGIN = std::chrono::nanoseconds(500);
 
+// Covers NTSC 1001/1000 pulldown deltas (~0.1%, e.g. 59.94 Hz vs 60.00 Hz = +16.7 us)
+// while remaining far narrower than any distinct display refresh modes.
+inline constexpr int64_t NTSC_RATIO_MARGIN_DIVISOR = 500;
+
+inline std::chrono::nanoseconds swapIntervalRoundingMargin(std::chrono::nanoseconds targetPeriod) {
+    if (targetPeriod <= std::chrono::nanoseconds(0)) {
+        return REFRESH_RATE_MARGIN;
+    }
+    return std::max(REFRESH_RATE_MARGIN,
+                    std::chrono::nanoseconds(targetPeriod.count() / NTSC_RATIO_MARGIN_DIVISOR));
+}
+
 // The part of Swappy's state that the ladder owns.
 struct LadderState {
     int32_t autoSwapInterval = 1;
@@ -129,8 +141,9 @@ inline int calculateSwapInterval(std::chrono::nanoseconds frameTime,
     auto div_result = std::div(frameTime.count(), refreshPeriod.count());
     auto framesPerRefresh = div_result.quot;
     auto framesPerRefreshRemainder = div_result.rem;
+    const auto margin = swapIntervalRoundingMargin(frameTime);
 
-    return (framesPerRefresh + (framesPerRefreshRemainder > REFRESH_RATE_MARGIN.count() ? 1 : 0));
+    return (framesPerRefresh + (framesPerRefreshRemainder > margin.count() ? 1 : 0));
 }
 
 // The auto-swap interval range on a panel. `floor` is the interval the app's
@@ -188,7 +201,9 @@ namespace ladder_internal {
 // duration the app asked for? Re-evaluated on each step of the swapFaster loop,
 // because `interval` changes underneath it.
 inline bool swapFasterCondition(const LadderInput& in, int32_t interval) {
-    return in.swapDuration <= in.refreshPeriod * (interval - 1) + DURATION_ROUNDING_MARGIN;
+    const auto tolerance =
+            std::max(DURATION_ROUNDING_MARGIN, swapIntervalRoundingMargin(in.swapDuration));
+    return in.swapDuration <= in.refreshPeriod * (interval - 1) + tolerance;
 }
 
 // Returns true if the swap interval actually changed. Mutates `state`.
