@@ -295,20 +295,22 @@ public:
 
 private:
     // Returns the swap interval that paces pacedPeriod on refreshPeriod within
-    // DURATION_ROUNDING_MARGIN, or nullopt when no multiple of refreshPeriod
-    // does (for example, 33.3 ms on a 25 ms panel).
+    // the swap-interval rounding tolerance, or nullopt when no multiple of
+    // refreshPeriod does (for example, 33.3 ms on a 25 ms panel).
     [[nodiscard]] static std::optional<int32_t> swapIntervalForPacedPeriod(
             std::chrono::nanoseconds pacedPeriod, std::chrono::nanoseconds refreshPeriod) {
         using namespace std::chrono_literals;
         if (pacedPeriod <= 0ns || refreshPeriod <= 0ns) {
             return std::nullopt;
         }
-        // Round to the nearest multiple: calculateSwapInterval() rounds up once
-        // the remainder passes swapIntervalRoundingMargin(), which would reject
-        // paced periods up to DURATION_ROUNDING_MARGIN above a multiple.
+        // Round to the nearest multiple using the same tolerance as the ladder
+        // so NTSC pulldown switches (e.g. 60.00 Hz <-> 59.94 Hz) keep the
+        // active paced cadence instead of falling through to frame-work sizing.
         const int64_t interval = (pacedPeriod + refreshPeriod / 2) / refreshPeriod;
+        const auto tolerance =
+                std::max(DURATION_ROUNDING_MARGIN, swapIntervalRoundingMargin(pacedPeriod));
         if (interval < 1 || interval > INT32_MAX ||
-            std::chrono::abs(refreshPeriod * interval - pacedPeriod) > DURATION_ROUNDING_MARGIN) {
+            std::chrono::abs(refreshPeriod * interval - pacedPeriod) > tolerance) {
             return std::nullopt;
         }
         return static_cast<int32_t>(interval);

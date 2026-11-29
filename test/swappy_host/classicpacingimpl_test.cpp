@@ -1327,3 +1327,22 @@ TEST(ClassicPacingImplTest, LongPauseDuringCooldownDropsPreservedCostForTimingSw
             TimingChange{.oldRefreshPeriod = k60Hz});
     EXPECT_EQ(afterPause.state.swapInterval, 2);
 }
+
+TEST(ClassicPacingImplTest, DisplayTimingChangeKeeps60FpsAcrossNtscSwitchWithHitchInflatedMean) {
+    // 112 healthy 10 ms frames + 10 hitches (100 ms): raw mean is 17.38 ms (> 16.68 ms)
+    // while miss rate is 8% (<= 10%), so a 60.00 Hz -> 59.94 Hz NTSC switch must keep
+    // interval 1 rather than falling back to frame-work sizing and downshifting to 30 FPS.
+    ClassicPacingImplementation pacing;
+    const TimePoint afterHealthy = feed(pacing, TimePoint{}, 112, k60Hz, 10ms, 10ms);
+    const TimePoint now = feed(pacing, afterHealthy, 10, k60Hz, 100ms, 10ms, /*miss=*/true);
+
+    const PacingResult result = pacing.onDisplayTimingsChanged(
+            PacingInputs{
+                    .now = now,
+                    .refreshPeriod = 16'683'350ns,
+                    .swapDuration = k60Hz,
+                    .votableRefreshPeriods = kSetFrameRateVotable,
+            },
+            TimingChange{.oldRefreshPeriod = k60Hz});
+    EXPECT_EQ(result.state.swapInterval, 1);
+}
