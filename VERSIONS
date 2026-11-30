@@ -6,7 +6,7 @@
 # Nickname      JetPackName             ProjectName             Version  JetPackSubscript
 #
 AGDK            NA                      NA                      2022.1.1 alpha01
-swappy          games-frame-pacing      games-frame-pacing      2.3.0    alpha01
+swappy          games-frame-pacing      games-frame-pacing      2.3.0    beta01
 tuningfork      games-performance-tuner games-performance-tuner 2.3.0    alpha01
 oboe            oboe                    None                    1.0.1    alpha01
 game_activity   games-activity          game-activity           4.4.2
