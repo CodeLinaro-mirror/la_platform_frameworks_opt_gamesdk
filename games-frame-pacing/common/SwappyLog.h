@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <string>
 
 #if ENABLE_SWAPPY_LOGGING
@@ -29,21 +30,21 @@
             SWAPPY_LOGW_ONCE(__VA_ARGS__); \
         }                                  \
     } while (0)
-#define SWAPPY_LOGW_ONCE(...)                                  \
-    do {                                                       \
-        static bool alogw_once##__FILE__##__LINE__##__ = true; \
-        if (alogw_once##__FILE__##__LINE__##__) {              \
-            alogw_once##__FILE__##__LINE__##__ = false;        \
-            SWAPPY_LOGW(__VA_ARGS__);                          \
-        }                                                      \
+// The flags are atomic because several threads reach the same log statement,
+// for example the fence waiter threads of two swapchains.
+#define SWAPPY_LOGW_ONCE(...)                                                                \
+    do {                                                                                     \
+        static std::atomic<bool> alogw_once##__FILE__##__LINE__##__{true};                   \
+        if (alogw_once##__FILE__##__LINE__##__.exchange(false, std::memory_order_relaxed)) { \
+            SWAPPY_LOGW(__VA_ARGS__);                                                        \
+        }                                                                                    \
     } while (0)
-#define SWAPPY_LOGE_ONCE(...)                                  \
-    do {                                                       \
-        static bool aloge_once##__FILE__##__LINE__##__ = true; \
-        if (aloge_once##__FILE__##__LINE__##__) {              \
-            aloge_once##__FILE__##__LINE__##__ = false;        \
-            SWAPPY_LOGE(__VA_ARGS__);                          \
-        }                                                      \
+#define SWAPPY_LOGE_ONCE(...)                                                                \
+    do {                                                                                     \
+        static std::atomic<bool> aloge_once##__FILE__##__LINE__##__{true};                   \
+        if (aloge_once##__FILE__##__LINE__##__.exchange(false, std::memory_order_relaxed)) { \
+            SWAPPY_LOGE(__VA_ARGS__);                                                        \
+        }                                                                                    \
     } while (0)
 
 #define SWAPPY_LOGV(...) __android_log_print(ANDROID_LOG_VERBOSE, LOG_TAG, __VA_ARGS__)
