@@ -512,65 +512,90 @@ void addToTracers(Tracers& tracers, Func func, void* userData) {
 template <typename Tracers, typename Func>
 void removeFromTracers(Tracers& tracers, Func func) {
     if (func != nullptr) {
-        for (auto it = tracers.begin(); it != tracers.end();) {
-            auto jt = it;
-            it++;
-            if (jt->function == func) {
-                tracers.erase(jt);
-            }
-        }
+        tracers.erase(std::remove_if(tracers.begin(), tracers.end(),
+                                     [func](const auto& tracer) {
+                                         return tracer.function == func;
+                                     }),
+                      tracers.end());
     }
 }
 
+std::shared_ptr<const SwappyCommon::SwappyTracerCallbacks> SwappyCommon::injectedTracers() const {
+    std::lock_guard<std::mutex> lock(mTracerMutex);
+    return mInjectedTracers;
+}
+
 void SwappyCommon::addTracerCallbacks(const SwappyTracer& tracer) {
-    addToTracers(mInjectedTracers.preWait, tracer.preWait, tracer.userData);
-    addToTracers(mInjectedTracers.postWait, tracer.postWait, tracer.userData);
-    addToTracers(mInjectedTracers.preSwapBuffers, tracer.preSwapBuffers, tracer.userData);
-    addToTracers(mInjectedTracers.postSwapBuffers, tracer.postSwapBuffers, tracer.userData);
-    addToTracers(mInjectedTracers.startFrame, tracer.startFrame, tracer.userData);
-    addToTracers(mInjectedTracers.swapIntervalChanged, tracer.swapIntervalChanged, tracer.userData);
+    std::lock_guard<std::mutex> lock(mTracerMutex);
+    auto tracers = mInjectedTracers ? std::make_shared<SwappyTracerCallbacks>(*mInjectedTracers)
+                                    : std::make_shared<SwappyTracerCallbacks>();
+    addToTracers(tracers->preWait, tracer.preWait, tracer.userData);
+    addToTracers(tracers->postWait, tracer.postWait, tracer.userData);
+    addToTracers(tracers->preSwapBuffers, tracer.preSwapBuffers, tracer.userData);
+    addToTracers(tracers->postSwapBuffers, tracer.postSwapBuffers, tracer.userData);
+    addToTracers(tracers->startFrame, tracer.startFrame, tracer.userData);
+    addToTracers(tracers->swapIntervalChanged, tracer.swapIntervalChanged, tracer.userData);
+    mInjectedTracers = std::move(tracers);
 }
 
 void SwappyCommon::removeTracerCallbacks(const SwappyTracer& tracer) {
-    removeFromTracers(mInjectedTracers.preWait, tracer.preWait);
-    removeFromTracers(mInjectedTracers.postWait, tracer.postWait);
-    removeFromTracers(mInjectedTracers.preSwapBuffers, tracer.preSwapBuffers);
-    removeFromTracers(mInjectedTracers.postSwapBuffers, tracer.postSwapBuffers);
-    removeFromTracers(mInjectedTracers.startFrame, tracer.startFrame);
-    removeFromTracers(mInjectedTracers.swapIntervalChanged, tracer.swapIntervalChanged);
+    std::lock_guard<std::mutex> lock(mTracerMutex);
+    if (!mInjectedTracers) {
+        return;
+    }
+    auto tracers = std::make_shared<SwappyTracerCallbacks>(*mInjectedTracers);
+    removeFromTracers(tracers->preWait, tracer.preWait);
+    removeFromTracers(tracers->postWait, tracer.postWait);
+    removeFromTracers(tracers->preSwapBuffers, tracer.preSwapBuffers);
+    removeFromTracers(tracers->postSwapBuffers, tracer.postSwapBuffers);
+    removeFromTracers(tracers->startFrame, tracer.startFrame);
+    removeFromTracers(tracers->swapIntervalChanged, tracer.swapIntervalChanged);
+    mInjectedTracers = std::move(tracers);
 }
 
 template <typename T, typename... Args>
-void executeTracers(T& tracers, Args... args) {
+void executeTracers(const T& tracers, Args... args) {
     for (const auto& tracer : tracers) {
         tracer.function(tracer.userData, std::forward<Args>(args)...);
     }
 }
 
 void SwappyCommon::preSwapBuffersCallbacks() {
-    executeTracers(mInjectedTracers.preSwapBuffers);
+    if (const auto tracers = injectedTracers()) {
+        executeTracers(tracers->preSwapBuffers);
+    }
 }
 
 void SwappyCommon::postSwapBuffersCallbacks() {
-    executeTracers(mInjectedTracers.postSwapBuffers,
-                   (int64_t)mPresentationTime.time_since_epoch().count());
+    if (const auto tracers = injectedTracers()) {
+        executeTracers(tracers->postSwapBuffers,
+                       (int64_t)mPresentationTime.time_since_epoch().count());
+    }
 }
 
 void SwappyCommon::preWaitCallbacks() {
-    executeTracers(mInjectedTracers.preWait);
+    if (const auto tracers = injectedTracers()) {
+        executeTracers(tracers->preWait);
+    }
 }
 
 void SwappyCommon::postWaitCallbacks(nanoseconds cpuTime, nanoseconds gpuTime) {
-    executeTracers(mInjectedTracers.postWait, cpuTime.count(), gpuTime.count());
+    if (const auto tracers = injectedTracers()) {
+        executeTracers(tracers->postWait, cpuTime.count(), gpuTime.count());
+    }
 }
 
 void SwappyCommon::startFrameCallbacks(int32_t currentFrame) {
-    executeTracers(mInjectedTracers.startFrame, currentFrame,
-                   (int64_t)mPresentationTime.time_since_epoch().count());
+    if (const auto tracers = injectedTracers()) {
+        executeTracers(tracers->startFrame, currentFrame,
+                       (int64_t)mPresentationTime.time_since_epoch().count());
+    }
 }
 
 void SwappyCommon::swapIntervalChangedCallbacks() {
-    executeTracers(mInjectedTracers.swapIntervalChanged);
+    if (const auto tracers = injectedTracers()) {
+        executeTracers(tracers->swapIntervalChanged);
+    }
 }
 
 void SwappyCommon::setAutoSwapInterval(bool enabled) {
