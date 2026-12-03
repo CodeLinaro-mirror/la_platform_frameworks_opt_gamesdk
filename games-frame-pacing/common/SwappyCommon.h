@@ -30,7 +30,6 @@
 #include "CPUTracer.h"
 #include "ChoreographerFilter.h"
 #include "Clock.h"
-#include "FrameDurations.h"
 #include "PacingImplementation.h"
 #include "RefreshPeriodSet.h"
 #include "Settings.h"
@@ -187,8 +186,6 @@ private:
     std::atomic<std::chrono::nanoseconds> mMeasuredSwapDuration;
 
     Clock::time_point mSwapTime{};
-
-    FrameDurations mFrameDurations GUARDED_BY(mMutex);
 
     bool mAutoSwapIntervalEnabled GUARDED_BY(mMutex) = true;
     bool mPipelineModeAutoMode GUARDED_BY(mMutex) = true;

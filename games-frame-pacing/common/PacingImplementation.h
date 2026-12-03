@@ -21,7 +21,6 @@
 #include <memory>
 #include <optional>
 
-#include "FrameDurations.h"
 #include "PacingTypes.h"
 #include "RefreshPeriodSet.h"
 
@@ -74,12 +73,15 @@ public:
     // Factory method: returns the active pacing strategy instance.
     static std::unique_ptr<PacingImplementation> create();
 
+    // Records a raw per-frame timing measurement from waitForNextFrame().
+    virtual void onFrameCompleted(const FrameSample& sample) = 0;
+
     // Resets per-window frame-rate vote state when a new ANativeWindow is bound.
     virtual void onWindowChanged() = 0;
 
     // Clears sample history and remembered pacing state when auto swap interval
     // mode is toggled on or off.
-    virtual void onAutoSwapIntervalChanged(FrameDurations& durations) = 0;
+    virtual void onAutoSwapIntervalChanged() = 0;
 
     // Evaluates a direct refresh-period vote (such as on frame-pacing reset).
     [[nodiscard]] virtual RefreshRateVote voteRefreshPeriod(
@@ -92,8 +94,7 @@ public:
     // votableRefreshPeriods.periods must stay valid for the duration of the
     // call.
     virtual PacingResult onFramePacingReset(
-            FrameDurations& durations, std::chrono::nanoseconds refreshPeriod,
-            std::chrono::nanoseconds minSwapDuration,
+            std::chrono::nanoseconds refreshPeriod, std::chrono::nanoseconds minSwapDuration,
             const VotableRefreshPeriods& votableRefreshPeriods = {}) = 0;
 
     // Sets configChanged when an auto-swap threshold change re-clamps the swap
@@ -101,14 +102,13 @@ public:
     // votableRefreshPeriods.periods must stay valid for the duration of the call.
     virtual PacingResult onDisplayTimingsChanged(
             int32_t currentSwapInterval, PipelineMode currentPipelineMode,
-            FrameDurations& durations, const TimingChange& change,
+            const TimingChange& change,
             const VotableRefreshPeriods& votableRefreshPeriods = {}) = 0;
 
     // votableRefreshPeriods.periods must stay valid for the duration of the call.
     virtual PacingResult updateSwapInterval(
             int32_t currentSwapInterval, PipelineMode currentPipelineMode,
-            FrameDurations& durations, std::chrono::nanoseconds refreshPeriod,
-            std::chrono::nanoseconds swapDuration,
+            std::chrono::nanoseconds refreshPeriod, std::chrono::nanoseconds swapDuration,
             std::chrono::nanoseconds autoSwapIntervalThreshold, bool pipelineModeAutoMode,
             const VotableRefreshPeriods& votableRefreshPeriods = {}) = 0;
 };

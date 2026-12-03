@@ -282,8 +282,8 @@ bool SwappyCommon::applyNextTimingSettings() {
     mAutoSwapIntervalThreshold = mNextAutoSwapIntervalThreshold;
 
     const PacingResult timingResult =
-            mPacingImpl->onDisplayTimingsChanged(mAutoSwapInterval, mPipelineMode, mFrameDurations,
-                                                 change, votableRefreshPeriods());
+            mPacingImpl->onDisplayTimingsChanged(mAutoSwapInterval, mPipelineMode, change,
+                                                 votableRefreshPeriods());
     mAutoSwapInterval = timingResult.autoSwapInterval;
     mPipelineMode = timingResult.pipelineMode;
     applyRefreshRateVote(timingResult.vote);
@@ -429,7 +429,7 @@ void SwappyCommon::recordFrameSample(std::chrono::nanoseconds cpuTime,
     SWAPPY_LOGV("frame %s", frameMissed ? "MISS" : "on time");
 
     std::lock_guard<std::mutex> lock(mMutex);
-    mFrameDurations.recordFrame(FrameSample{
+    mPacingImpl->onFrameCompleted(FrameSample{
             .timestamp = mClock.now(),
             .cpuTime = cpuTime,
             .gpuTime = gpuTime,
@@ -462,7 +462,7 @@ bool SwappyCommon::updateSwapInterval() {
         mMeasuredSwapDuration = 0ns;
         const nanoseconds effectiveMinSwapDuration = mFramePacingEnabled ? mSwapDuration : 0ns;
         const PacingResult resetResult =
-                mPacingImpl->onFramePacingReset(mFrameDurations, mCommonSettings.refreshPeriod,
+                mPacingImpl->onFramePacingReset(mCommonSettings.refreshPeriod,
                                                 effectiveMinSwapDuration, votableRefreshPeriods());
         mAutoSwapInterval = resetResult.autoSwapInterval;
         mPipelineMode = resetResult.pipelineMode;
@@ -480,7 +480,7 @@ bool SwappyCommon::updateSwapInterval() {
     }
 
     const auto result =
-            mPacingImpl->updateSwapInterval(mAutoSwapInterval, mPipelineMode, mFrameDurations,
+            mPacingImpl->updateSwapInterval(mAutoSwapInterval, mPipelineMode,
                                             mCommonSettings.refreshPeriod, mSwapDuration,
                                             mAutoSwapIntervalThreshold, mPipelineModeAutoMode,
                                             votableRefreshPeriods());
@@ -579,7 +579,7 @@ void SwappyCommon::setAutoSwapInterval(bool enabled) {
         return;
     }
     mAutoSwapIntervalEnabled = enabled;
-    mPacingImpl->onAutoSwapIntervalChanged(mFrameDurations);
+    mPacingImpl->onAutoSwapIntervalChanged();
 
     // non pipeline mode is not supported when auto mode is disabled
     if (!enabled) {
