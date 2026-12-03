@@ -24,6 +24,8 @@
 #include <deque>
 #include <utility>
 
+#include "PacingTypes.h"
+
 // The frame-time accumulator behind Swappy's swap interval decision.
 //
 // Kept free of platform dependencies (no JNI, ChoreographerThread, or
@@ -33,10 +35,6 @@
 // next frame.
 
 namespace swappy {
-
-// At namespace scope rather than nested in SwappyCommon, because
-// FrameDuration::getTime() takes it.
-enum class PipelineMode { Off, On };
 
 // Added to every frame time as a safety margin against the measured cost being
 // an underestimate. `inline` because FrameDuration::getTime() below is an

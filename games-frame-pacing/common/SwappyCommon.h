@@ -30,7 +30,6 @@
 #include "CPUTracer.h"
 #include "ChoreographerFilter.h"
 #include "Clock.h"
-#include "DisplayRateController.h"
 #include "FrameDurations.h"
 #include "PacingImplementation.h"
 #include "RefreshPeriodSet.h"

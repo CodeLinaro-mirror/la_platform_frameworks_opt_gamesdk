@@ -47,7 +47,7 @@ enum class TraceBackend { GL, Vulkan };
 #include <optional>
 #include <tuple>
 
-#include "FrameDurations.h"
+#include "PacingTypes.h"
 #include "SwapIntervalLadder.h"
 
 namespace swappy {

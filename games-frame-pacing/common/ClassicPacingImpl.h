@@ -32,7 +32,10 @@
 #include <cstdint>
 #include <optional>
 
+#include "DisplayRateController.h"
+#include "FrameDurations.h"
 #include "PacingImplementation.h"
+#include "SwapIntervalLadder.h"
 
 namespace swappy {
 

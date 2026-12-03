@@ -21,7 +21,7 @@
 #include <deque>
 
 #include "Clock.h"
-#include "PacingImplementation.h"
+#include "PacingTypes.h"
 
 namespace swappy::testing {
 

@@ -21,11 +21,20 @@
 #include <memory>
 #include <optional>
 
-#include "DisplayRateController.h"
 #include "FrameDurations.h"
-#include "SwapIntervalLadder.h"
+#include "PacingTypes.h"
+#include "RefreshPeriodSet.h"
 
 namespace swappy {
+
+// Platform refresh-rate voting path and currently reported refresh periods.
+struct VotableRefreshPeriods {
+    // Non-owning pointer; null until the platform reports refresh periods.
+    const RefreshPeriodMap* periods = nullptr;
+    // True when ANativeWindow_setFrameRate is active on a bound window; false
+    // selects physical Display.Modes via preferredDisplayModeId.
+    bool usesSetFrameRate = false;
+};
 
 struct RefreshRateVote {
     // Frame rate (in Hz) for ANativeWindow_setFrameRate when outside the deadband.
