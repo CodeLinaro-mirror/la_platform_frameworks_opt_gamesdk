@@ -225,8 +225,9 @@ public:
         int32_t autoSwapInterval = calculateSwapInterval(targetDuration, change.newRefreshPeriod);
         // The 2 s mean includes hitches of up to 100 ms, so trust the miss rate,
         // as the ladder does.
-        if (livePipelineFrameTime != 0ns &&
-            mDurations.getMissedFramePercent() <= FRAME_DROP_THRESHOLD) {
+        const auto missedPercent = mDurations.getMissedFramePercent();
+        if (livePipelineFrameTime != 0ns && missedPercent.has_value() &&
+            *missedPercent <= FRAME_DROP_THRESHOLD) {
             const auto keptInterval =
                     swapIntervalForPacedPeriod(oldPacedPeriod, change.newRefreshPeriod);
             if (keptInterval.has_value()) {

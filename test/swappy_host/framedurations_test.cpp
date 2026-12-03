@@ -506,3 +506,86 @@ TEST(FrameDurationsTest, RecordFrameHandlesPipelinedAndUnpipelinedSamples) {
     EXPECT_EQ(unpipelined.getAverageFrameTime().getGpuTime(), 5ms);
     EXPECT_EQ(unpipelined.getMissedFramePercent(), 33);
 }
+
+// ---------------------------------------------------------------------------
+// Separated deadline-miss and frame-cost reset lifecycles
+// ---------------------------------------------------------------------------
+
+TEST(FrameDurationsTest, ClearMissesFittingBudgetDuringCooldownIgnoresPreResetMisses) {
+    FrameDurations durations;
+    const TimePoint start = feed(durations, TimePoint{}, 130, kFrame60Hz, 20ms, 0ns, /*miss=*/true);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+
+    durations.resetForNewDeadline();
+    EXPECT_EQ(durations.getMissedFramePercent(), std::nullopt);
+
+    // Add post-reset misses while pre-reset 20 ms misses are still retained in
+    // the cost window. Pruning for a 25 ms budget must clear only the post-reset
+    // 20 ms miss without decrementing past zero for pre-reset misses.
+    durations.add(FrameDuration(20ms, 0ns, /*miss=*/true), start);
+    durations.add(FrameDuration(28ms, 0ns, /*miss=*/true), start + 1s);
+    durations.clearMissesFittingBudget(25ms, PipelineMode::On);
+    EXPECT_EQ(durations.getMissedFramePercent(), std::nullopt);
+
+    durations.add(FrameDuration(10ms, 0ns, /*miss=*/false), start + 2s + 1ns);
+    EXPECT_EQ(durations.getMissedFramePercent(), 33);
+}
+
+TEST(FrameDurationsTest, ResetForNewDeadlineRestartsCooldownAndMissesWhilePreservingCost) {
+    FrameDurations durations;
+    TimePoint now = feed(durations, TimePoint{}, 130, kFrame60Hz, 38ms, 0ns, /*miss=*/true);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+    ASSERT_TRUE(durations.ladderSnapshot().has_value());
+
+    durations.resetForNewDeadline();
+
+    // Cooldown is active and misses are invalidated, so the ladder cannot decide.
+    EXPECT_EQ(durations.getMissedFramePercent(), std::nullopt);
+    EXPECT_FALSE(durations.hasEnoughSamples());
+    EXPECT_FALSE(durations.ladderSnapshot().has_value());
+
+    // Frame-cost estimation stays valid across the deadline reset.
+    EXPECT_EQ(durations.getAverageFrameTime().getCpuTime(), 38ms);
+
+    // By the time the 2 s cooldown elapses with new 10 ms frames, all pre-step
+    // 38 ms cost samples have aged out of the rolling cost window.
+    feed(durations, now, 130, kFrame60Hz, 10ms, 0ns, /*miss=*/false);
+    const auto snapshot = durations.ladderSnapshot();
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->averageFrameTime.getCpuTime(), 10ms);
+    EXPECT_EQ(snapshot->missedFramesPercent, 0);
+}
+
+TEST(FrameDurationsTest, CompleteLastPipelinedFrameAfterDeadlineResetUpdatesCostOnly) {
+    FrameDurations durations;
+    const TimePoint start{};
+
+    durations.add(FrameDuration::withPendingGpu(6ms, /*cpuMissedDeadline=*/false), start);
+    EXPECT_FALSE(durations.completeLastPipelinedFrame(10ms, /*gpuMissedDeadline=*/false));
+    durations.add(FrameDuration::withPendingGpu(6ms, /*cpuMissedDeadline=*/false), start + 1s);
+    EXPECT_FALSE(durations.completeLastPipelinedFrame(10ms, /*gpuMissedDeadline=*/false));
+    durations.add(FrameDuration::withPendingGpu(6ms, /*cpuMissedDeadline=*/false),
+                  start + 2s + 1ns);
+    ASSERT_TRUE(durations.hasEnoughSamples());
+
+    durations.resetForNewDeadline();
+
+    // The pre-step frame's GPU fence retires on the next frame: its cost updates
+    // the rolling mean (avg(10ms, 10ms, 40ms) = 20ms), while its pre-step miss
+    // is ignored by the cleared miss tracker.
+    EXPECT_FALSE(durations.completeLastPipelinedFrame(40ms, /*gpuMissedDeadline=*/true));
+    EXPECT_EQ(durations.getMissedFramePercent(), std::nullopt);
+    EXPECT_EQ(durations.getAverageFrameTime().getGpuTime(), 20ms);
+}
+
+TEST(FrameDurationsTest, PauseDuringCooldownDropsPreservedPreStepCost) {
+    FrameDurations durations;
+    const TimePoint now = feed(durations, TimePoint{}, 130, kFrame60Hz, 38ms, 0ns, /*miss=*/true);
+    durations.resetForNewDeadline();
+    ASSERT_EQ(durations.getAverageFrameTime().getCpuTime(), 38ms);
+
+    // A pause > 2 s after a deadline reset discards the preserved pre-pause cost.
+    durations.add(FrameDuration(8ms, 4ms, /*miss=*/false), now + 10s);
+    EXPECT_EQ(durations.getMissedFramePercent(), std::nullopt);
+    EXPECT_EQ(durations.getAverageFrameTime().getTime(PipelineMode::On), 0ns);
+}

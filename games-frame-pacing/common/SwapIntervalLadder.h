@@ -300,24 +300,20 @@ inline LadderDecision decideSwapInterval(const LadderState& current, const Ladde
 }
 
 // Assembles the decision's inputs from the frame-time window, or returns
-// nullopt if the window is too short to decide on.
-//
-// This exists to make one ordering bug unrepresentable. Before the extraction
-// the caller had to test hasEnoughSamples() itself, and two of the values below
-// are actively unsafe without it: getAverageFrameTime() returns a zero duration
-// (which reads as "everything fits", i.e. upshift) and getMissedFramePercent()
-// divides by an empty window.
+// nullopt while the 2 s ladder cooldown is active or the miss window is too
+// short to decide on.
 inline std::optional<LadderInput> makeLadderInput(
         const FrameDurations& durations, std::chrono::nanoseconds refreshPeriod,
         std::chrono::nanoseconds swapDuration, std::chrono::nanoseconds autoSwapIntervalThreshold,
         bool pipelineModeAutoMode) {
-    if (!durations.hasEnoughSamples()) {
+    const auto snapshot = durations.ladderSnapshot();
+    if (!snapshot.has_value()) {
         return std::nullopt;
     }
 
     LadderInput in;
-    in.averageFrameTime = durations.getAverageFrameTime();
-    in.missedFramesPercent = durations.getMissedFramePercent();
+    in.averageFrameTime = snapshot->averageFrameTime;
+    in.missedFramesPercent = snapshot->missedFramesPercent;
     in.refreshPeriod = refreshPeriod;
     in.swapDuration = swapDuration;
     in.autoSwapIntervalThreshold = autoSwapIntervalThreshold;

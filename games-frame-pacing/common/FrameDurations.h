@@ -22,17 +22,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <utility>
 
 #include "PacingTypes.h"
 
-// The frame-time accumulator behind Swappy's swap interval decision.
+// Frame-time tracking behind Swappy's swap interval ladder and display timing
+// updates. One rolling sample deque serves two independent reset lifecycles:
+//   1. Deadline misses — suffix starting at mMissWindowStart, invalidated via
+//                        resetForNewDeadline() whenever the active deadline
+//                        changes (restarting the 2 s ladder cooldown) or pruned
+//                        via clearMissesFittingBudget().
+//   2. Frame cost      — full rolling window of CPU/GPU work, preserved across
+//                        ladder steps and threshold changes and cleared only on
+//                        clear() or pauses longer than 2 s.
 //
 // Kept free of platform dependencies (no JNI, ChoreographerThread, or
-// SwappyDisplayManager headers) so host tests can exercise the two-second
-// sample window and the clear-on-change behaviour directly: together they are
-// what make a bad swap interval persist rather than correct itself on the
-// next frame.
+// SwappyDisplayManager headers) so host tests can exercise both lifecycles
+// directly.
 
 namespace swappy {
 
@@ -112,22 +119,31 @@ private:
     static constexpr std::chrono::nanoseconds MAX_DURATION = std::chrono::milliseconds(100);
 };
 
+// Tracks rolling CPU/GPU frame cost and active-deadline misses over one sample
+// deque so each lifecycle event resets only the state it invalidates:
+//   - resetForNewDeadline(): advances mMissWindowStart past existing samples,
+//     clearing misses and restarting the 2 s ladder cooldown while keeping the
+//     rolling frame-cost estimate intact.
+//   - clear(): resets both (app floor change, reset, auto-mode toggle, or
+//     pauses longer than FRAME_DURATION_SAMPLE_SECONDS).
 class FrameDurations {
 public:
     using TimePoint = std::chrono::time_point<std::chrono::steady_clock>;
 
+    struct WindowSnapshot {
+        FrameDuration averageFrameTime;
+        int missedFramesPercent = 0;
+    };
+
     // The caller supplies the sample timestamp rather than add() reading
     // steady_clock::now() itself, so host tests can drive a multi-minute
     // timeline in microseconds. Timestamps must be non-decreasing across
-    // calls: the eviction loop below and hasEnoughSamples() both measure
-    // spans between stored samples and will under-report the window if time
-    // goes backwards. SwappyCommon reads the clock under mMutex, which gives
-    // this ordering for free on the production path.
+    // calls. SwappyCommon reads the clock under mMutex, which gives this
+    // ordering for free on the production path.
     //
     // A gap longer than FRAME_DURATION_SAMPLE_SECONDS between consecutive
-    // samples leaves no prior sample inside the current window, so the window
-    // restarts from the new sample rather than letting the eviction loop retain
-    // one stale pre-pause sample alongside it.
+    // samples restarts both windows from the new sample so no stale pre-pause
+    // sample survives outside the current window.
     void add(FrameDuration frameDuration, TimePoint now) {
         if (!mFrames.empty() && now - mFrames.back().first > FRAME_DURATION_SAMPLE_SECONDS) {
             clear();
@@ -142,9 +158,8 @@ public:
             ++mMissedFrameCount;
         }
 
-        // Note the `begin() + 1` and the `size() >= 2` guard: one sample older
-        // than the window is deliberately retained, so that hasEnoughSamples()
-        // can still measure a span of at least FRAME_DURATION_SAMPLE_SECONDS.
+        // Retain one sample older than FRAME_DURATION_SAMPLE_SECONDS so
+        // hasEnoughSamples() stays true in steady state.
         while (mFrames.size() >= 2 &&
                now - (mFrames.begin() + 1)->first > FRAME_DURATION_SAMPLE_SECONDS) {
             const FrameDuration& evicted = mFrames.front().second;
@@ -153,7 +168,9 @@ public:
                 mGpuTimeSum -= evicted.getGpuTime();
                 --mGpuSampleCount;
             }
-            if (evicted.frameMiss()) {
+            if (mMissWindowStart > 0) {
+                --mMissWindowStart;
+            } else if (evicted.frameMiss()) {
                 --mMissedFrameCount;
             }
             mFrames.pop_front();
@@ -173,31 +190,53 @@ public:
         }
     }
 
-    bool hasEnoughSamples() const {
-        return (!mFrames.empty()) &&
-                (mFrames.back().first - mFrames.front().first > FRAME_DURATION_SAMPLE_SECONDS);
+    // Returns true once the miss window, whose 2 s span is the ladder cooldown,
+    // has enough history for a ladder decision. Because the miss window is a
+    // suffix of mFrames with non-decreasing timestamps, this implies a full
+    // frame-cost window as well.
+    [[nodiscard]] bool hasEnoughSamples() const {
+        return hasEnoughMissSamples();
     }
 
-    // Returns a zero-initialised duration when the window is too short. Callers
-    // must test hasEnoughSamples() first, or they will read a frame time of
-    // zero as "everything fits" and upshift. Completed GPU samples are averaged
-    // over mGpuSampleCount so a trailing pending pipelined sample never biases
-    // the GPU mean downward.
-    FrameDuration getAverageFrameTime() const {
-        if (!hasEnoughSamples()) {
+    // Returns a consistent snapshot for a ladder decision once the 2 s miss
+    // window has filled (implying a full cost window), or std::nullopt
+    // otherwise.
+    [[nodiscard]] std::optional<WindowSnapshot> ladderSnapshot() const {
+        const auto missedPercent = getMissedFramePercent();
+        if (!missedPercent.has_value()) {
+            return std::nullopt;
+        }
+        return WindowSnapshot{
+                .averageFrameTime = getAverageFrameTime(),
+                .missedFramesPercent = *missedPercent,
+        };
+    }
+
+    // Returns the estimated mean frame cost when the cost window is full, or a
+    // zero-initialised duration otherwise. Remains valid across
+    // resetForNewDeadline(). Completed GPU samples are averaged over
+    // mGpuSampleCount so a trailing pending pipelined sample never biases the
+    // GPU mean downward.
+    [[nodiscard]] FrameDuration getAverageFrameTime() const {
+        if (!hasEnoughCostSamples()) {
             return {};
         }
         const auto avgCpu = mCpuTimeSum / static_cast<int64_t>(mFrames.size());
         const auto avgGpu = mGpuSampleCount > 0
                 ? (mGpuTimeSum / static_cast<int64_t>(mGpuSampleCount))
                 : std::chrono::nanoseconds(0);
-        return FrameDuration(avgCpu, avgGpu, false);
+        return FrameDuration(avgCpu, avgGpu, /*frameMissedDeadline=*/false);
     }
 
-    // Divides by the sample count without guarding against an empty window.
-    // Safe only because every caller tests hasEnoughSamples() first.
-    int getMissedFramePercent() const {
-        return std::round(mMissedFrameCount * 100.0f / mFrames.size());
+    // Returns the rounded percentage of missed frames when the miss window is
+    // full, or std::nullopt otherwise, such as during the ladder cooldown after
+    // resetForNewDeadline().
+    [[nodiscard]] std::optional<int> getMissedFramePercent() const {
+        if (!hasEnoughMissSamples()) {
+            return std::nullopt;
+        }
+        const size_t missSampleCount = mFrames.size() - mMissWindowStart;
+        return static_cast<int>(std::round(mMissedFrameCount * 100.0f / missSampleCount));
     }
 
     // Attach the newest pending pipelined sample's GPU duration (when
@@ -217,9 +256,9 @@ public:
     }
 
     // Marks the newest sample as missed if it is on time. Does nothing when the
-    // window is empty after clear().
+    // miss window is empty after clear() or resetForNewDeadline().
     bool markLastFrameMissed() {
-        if (mFrames.empty() || mFrames.back().second.frameMiss()) {
+        if (mMissWindowStart >= mFrames.size() || mFrames.back().second.frameMiss()) {
             return false;
         }
         mFrames.back().second.markMiss();
@@ -228,18 +267,31 @@ public:
     }
 
     // Clears deadline-miss flags whose work duration fits `budget` under
-    // `pipeline`, while retaining sample timestamps and work durations.
+    // `pipeline`, while retaining sample timestamps, cost history, and
+    // unresolved misses.
     void clearMissesFittingBudget(std::chrono::nanoseconds budget, PipelineMode pipeline) {
-        for (auto& entry : mFrames) {
-            if (entry.second.frameMiss() && entry.second.getTime(pipeline) <= budget) {
-                entry.second.clearMiss();
+        for (auto it = mFrames.begin() + static_cast<std::ptrdiff_t>(mMissWindowStart);
+             it != mFrames.end(); ++it) {
+            if (it->second.frameMiss() && it->second.getTime(pipeline) <= budget) {
+                it->second.clearMiss();
                 --mMissedFrameCount;
             }
         }
     }
 
+    // Invalidates deadline-miss tracking for a new pacing deadline, which
+    // restarts the 2 s ladder cooldown, while keeping the rolling frame-cost
+    // estimate.
+    void resetForNewDeadline() {
+        mMissWindowStart = mFrames.size();
+        mMissedFrameCount = 0;
+    }
+
+    // Resets deadline-miss history, restarting the ladder cooldown, and
+    // frame-cost history.
     void clear() {
         mFrames.clear();
+        mMissWindowStart = 0;
         mCpuTimeSum = std::chrono::nanoseconds(0);
         mGpuTimeSum = std::chrono::nanoseconds(0);
         mGpuSampleCount = 0;
@@ -250,7 +302,19 @@ private:
     static constexpr std::chrono::nanoseconds FRAME_DURATION_SAMPLE_SECONDS =
             std::chrono::seconds(2);
 
+    [[nodiscard]] bool hasEnoughCostSamples() const {
+        return !mFrames.empty() &&
+                (mFrames.back().first - mFrames.front().first > FRAME_DURATION_SAMPLE_SECONDS);
+    }
+
+    [[nodiscard]] bool hasEnoughMissSamples() const {
+        return mMissWindowStart < mFrames.size() &&
+                (mFrames.back().first - mFrames[mMissWindowStart].first >
+                 FRAME_DURATION_SAMPLE_SECONDS);
+    }
+
     std::deque<std::pair<TimePoint, FrameDuration>> mFrames;
+    size_t mMissWindowStart = 0;
     std::chrono::nanoseconds mCpuTimeSum = std::chrono::nanoseconds(0);
     std::chrono::nanoseconds mGpuTimeSum = std::chrono::nanoseconds(0);
     size_t mGpuSampleCount = 0;
