@@ -50,7 +50,7 @@ public:
     }
 
     void onAutoSwapIntervalChanged() override {
-        forgetSamples();
+        mDurations.clear();
     }
 
     RefreshRateVote voteRefreshPeriod(
@@ -83,7 +83,7 @@ public:
             std::chrono::nanoseconds refreshPeriod, std::chrono::nanoseconds minSwapDuration,
             const VotableRefreshPeriods& votableRefreshPeriods = {}) override {
         using namespace std::chrono_literals;
-        forgetSamples();
+        mDurations.clear();
         std::chrono::nanoseconds resetTarget = minSwapDuration;
         if (resetTarget <= 0ns) {
             resetTarget = refreshPeriod;
@@ -177,9 +177,7 @@ public:
                                          autoSwapIntervalThreshold, votableRefreshPeriods);
 
         if (decision.configChanged) {
-            restartSamples(decision.preferredRefreshPeriodHint);
-        } else {
-            mLastClearedPipelineFrameTime = 0ns;
+            mDurations.resetForNewDeadline();
         }
 
         return PacingResult{
@@ -196,7 +194,7 @@ public:
             const VotableRefreshPeriods& votableRefreshPeriods = {}) override {
         using namespace std::chrono_literals;
         if (!change.autoSwapIntervalEnabled) {
-            forgetSamples();
+            mDurations.clear();
             const int32_t autoSwapInterval =
                     calculateSwapInterval(change.swapDuration, change.newRefreshPeriod);
             return PacingResult{
@@ -209,25 +207,22 @@ public:
         }
 
         if (change.swapDurationChanged) {
-            forgetSamples();
+            mDurations.clear();
         }
 
         const auto oldPacedPeriod = change.oldRefreshPeriod * currentSwapInterval;
-        const auto livePipelineFrameTime =
-                mDurations.getAverageFrameTime().getTime(PipelineMode::On);
-        const auto rememberedPipelineFrameTime = livePipelineFrameTime != 0ns
-                ? livePipelineFrameTime
-                : mLastClearedPipelineFrameTime;
-        const auto targetDuration = rememberedPipelineFrameTime != 0ns ? rememberedPipelineFrameTime
-                                                                       : change.swapDuration;
-        // Size from the frame time with FRAME_MARGIN, as the ladder does. A
-        // remembered hint is the frame time the ladder just stepped on.
+        const auto pipelineFrameTime = mDurations.getAverageFrameTime().getTime(PipelineMode::On);
+        const auto targetDuration =
+                pipelineFrameTime != 0ns ? pipelineFrameTime : change.swapDuration;
+        // Size from the frame time with FRAME_MARGIN, as the ladder does.
         int32_t autoSwapInterval = calculateSwapInterval(targetDuration, change.newRefreshPeriod);
         // The 2 s mean includes hitches of up to 100 ms, so trust the miss rate,
-        // as the ladder does.
-        const auto missedPercent = mDurations.getMissedFramePercent();
-        if (livePipelineFrameTime != 0ns && missedPercent.has_value() &&
-            *missedPercent <= FRAME_DROP_THRESHOLD) {
+        // as the ladder does, once the miss window has refilled after a ladder
+        // step or threshold change. Until then the frame time keeps FRAME_MARGIN,
+        // so an immediate refresh switch does not undo the step.
+        const auto settledMissPercent = mDurations.getMissedFramePercent();
+        if (pipelineFrameTime != 0ns && settledMissPercent.has_value() &&
+            *settledMissPercent <= FRAME_DROP_THRESHOLD) {
             const auto keptInterval =
                     swapIntervalForPacedPeriod(oldPacedPeriod, change.newRefreshPeriod);
             if (keptInterval.has_value()) {
@@ -240,7 +235,7 @@ public:
                 // platform serves a 39.5 Hz vote at 40 Hz. That vote already
                 // added FRAME_MARGIN, and adding it again would step one interval
                 // past the served rate, so size from the frame work alone.
-                autoSwapInterval = calculateSwapInterval(livePipelineFrameTime - FRAME_MARGIN,
+                autoSwapInterval = calculateSwapInterval(pipelineFrameTime - FRAME_MARGIN,
                                                          change.newRefreshPeriod);
             }
         }
@@ -255,7 +250,7 @@ public:
         RefreshRateVote vote;
         bool configChanged = false;
         if (change.autoSwapIntervalThresholdChanged && !change.swapDurationChanged) {
-            restartSamples(rememberedPipelineFrameTime);
+            mDurations.resetForNewDeadline();
             // Report the re-clamp so the caller notifies swapIntervalChanged
             // listeners.
             configChanged = autoSwapInterval != currentSwapInterval;
@@ -277,10 +272,9 @@ public:
                 // On a window re-bind without a floor or recovery trigger, re-vote
                 // the active pacing target rather than kicking a downshifted panel
                 // back to the app floor.
-                if (!floorOrRecoveryVote && rememberedPipelineFrameTime != 0ns) {
-                    voteTarget = newPacedPeriod > 0ns
-                            ? std::min(rememberedPipelineFrameTime, newPacedPeriod)
-                            : rememberedPipelineFrameTime;
+                if (!floorOrRecoveryVote && pipelineFrameTime != 0ns) {
+                    voteTarget = newPacedPeriod > 0ns ? std::min(pipelineFrameTime, newPacedPeriod)
+                                                      : pipelineFrameTime;
                 }
                 vote = voteClampedRefreshPeriod(autoSwapInterval, bounds, voteTarget,
                                                 change.swapDuration,
@@ -298,20 +292,6 @@ public:
     }
 
 private:
-    // Sample clears go through forgetSamples() or restartSamples(), so each one
-    // decides whether mLastClearedPipelineFrameTime survives it.
-    void forgetSamples() {
-        mDurations.clear();
-        mLastClearedPipelineFrameTime = std::chrono::nanoseconds(0);
-    }
-
-    // Clears samples while keeping `pipelineFrameTime` until new samples or an
-    // explicit reset arrive.
-    void restartSamples(std::chrono::nanoseconds pipelineFrameTime) {
-        mDurations.clear();
-        mLastClearedPipelineFrameTime = pipelineFrameTime;
-    }
-
     // Returns the swap interval that paces pacedPeriod on refreshPeriod within
     // DURATION_ROUNDING_MARGIN, or nullopt when no multiple of refreshPeriod
     // does (for example, 33.3 ms on a 25 ms panel).
@@ -357,9 +337,6 @@ private:
 
     FrameDurations mDurations;
     DisplayRateController mDisplayRateController;
-    // Pipelined frame time of the last cleared window that preserves pacing,
-    // read by onDisplayTimingsChanged() while samples refill; zero when unknown.
-    std::chrono::nanoseconds mLastClearedPipelineFrameTime{0};
 };
 
 } // namespace swappy

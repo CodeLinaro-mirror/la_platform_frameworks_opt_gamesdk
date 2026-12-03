@@ -2021,11 +2021,10 @@ TEST_F(SwappyCommonHostTest, TogglingAutoSwapIntervalClearsStaleSamplesWithoutTi
     EXPECT_EQ(harness.swappy().getSwapDuration(), k60HzPeriod);
 }
 
-TEST_F(SwappyCommonHostTest,
-       TogglingAutoSwapIntervalForgetsRememberedClearedHintWithoutTimingChange) {
-    // After a ladder downshift stores a remembered cleared frame-time hint,
-    // toggling auto swap interval off and back on forgets that hint even when
-    // no display timing update runs while auto mode is disabled.
+TEST_F(SwappyCommonHostTest, TogglingAutoSwapIntervalForgetsFrameCostWithoutTimingChange) {
+    // A ladder downshift keeps the frame cost through its cooldown. Toggling
+    // auto swap interval off and back on forgets that cost even when no
+    // display timing update runs while auto mode is disabled.
     SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s});
     Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
     for (int i = 0; i < 150 && harness.swappy().getSwapDuration() != 3 * k60HzPeriod; ++i) {
@@ -2054,6 +2053,24 @@ TEST_F(SwappyCommonHostTest, RedundantSetAutoSwapIntervalCallDoesNotClearSampleW
         harness.runFrame(4ms, 24ms);
     }
     EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k60HzPeriod);
+}
+
+TEST_F(SwappyCommonHostTest, LongPauseRightAfterDownshiftForgetsPrePauseCostOnTimingSwitch) {
+    // After a downshift, FrameDurations keeps the rolling frame-cost window across
+    // the 2 s cooldown, but a pause longer than 2 s discards that stale pre-pause
+    // cost rather than letting it carry into a post-resume display switch.
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    for (int i = 0; i < 150 && harness.swappy().getSwapDuration() != 3 * k60HzPeriod; ++i) {
+        harness.runFrame(4ms, 38ms);
+    }
+    ASSERT_EQ(harness.swappy().getSwapDuration(), 3 * k60HzPeriod);
+
+    harness.clock().advanceBy(10s);
+    harness.runFrame(4ms, 4ms);
+    harness.triggerPassiveDisplayRateChange(k120HzPeriod);
+    harness.runFrames(2, 4ms, 4ms);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k120HzPeriod);
 }
 
 } // namespace

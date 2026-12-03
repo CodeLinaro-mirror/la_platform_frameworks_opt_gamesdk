@@ -99,14 +99,15 @@ struct LadderDecision {
     // changed.
     LadderState next;
 
-    // Whether the frame-time history should now be discarded and the caller's
-    // swap configuration re-applied.
+    // Whether the pacing deadline changed, so the caller should restart its
+    // deadline-miss window and re-apply its swap configuration. Frame cost
+    // stays valid across the change.
     //
     // This is NOT the same as `next != current`. The slower branch can turn
     // pipelining back on without changing the swap interval, and the original
     // code reports that as no change -- so the sample window survives. Callers
     // must apply `next` unconditionally and use this flag only for the
-    // clear-and-notify step.
+    // reset-and-notify step.
     bool configChanged = false;
 
     LadderAction action = LadderAction::None;
