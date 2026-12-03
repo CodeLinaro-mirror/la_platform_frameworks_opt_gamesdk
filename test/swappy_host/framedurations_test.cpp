@@ -443,3 +443,66 @@ TEST(FrameDurationsTest, PauseClearsCompletedPipelinedSampleBeforeNewFrame) {
     EXPECT_EQ(average.getGpuTime(), 8ms);
     EXPECT_EQ(durations.getMissedFramePercent(), 33);
 }
+
+TEST(FrameDurationsTest, RecordFrameHandlesPipelinedAndUnpipelinedSamples) {
+    // Pipelined mode: frame N carries frame N-1's completed GPU time and miss.
+    FrameDurations pipelined;
+    const TimePoint start{};
+    pipelined.recordFrame(FrameSample{
+            .timestamp = start,
+            .cpuTime = 5ms,
+            .gpuTime = -1ns,
+            .pipelineMode = PipelineMode::On,
+            .frameMissed = false,
+            .previousFrameMissed = false,
+    });
+    pipelined.recordFrame(FrameSample{
+            .timestamp = start + 1s,
+            .cpuTime = 5ms,
+            .gpuTime = 24ms,
+            .pipelineMode = PipelineMode::On,
+            .frameMissed = false,
+            .previousFrameMissed = true,
+    });
+    pipelined.recordFrame(FrameSample{
+            .timestamp = start + 2s + 1ns,
+            .cpuTime = 5ms,
+            .gpuTime = 12ms,
+            .pipelineMode = PipelineMode::On,
+            .frameMissed = false,
+            .previousFrameMissed = false,
+    });
+    ASSERT_TRUE(pipelined.hasEnoughSamples());
+    EXPECT_EQ(pipelined.getAverageFrameTime().getCpuTime(), 5ms);
+    EXPECT_EQ(pipelined.getAverageFrameTime().getGpuTime(), 18ms);
+    EXPECT_EQ(pipelined.getMissedFramePercent(), 33);
+
+    // Non-pipelined mode: GPU time and miss belong to the current frame directly.
+    FrameDurations unpipelined;
+    unpipelined.recordFrame(FrameSample{
+            .timestamp = start,
+            .cpuTime = 6ms,
+            .gpuTime = 4ms,
+            .pipelineMode = PipelineMode::Off,
+            .frameMissed = false,
+            .previousFrameMissed = true, // ignored in PipelineMode::Off
+    });
+    unpipelined.recordFrame(FrameSample{
+            .timestamp = start + 1s,
+            .cpuTime = 6ms,
+            .gpuTime = 4ms,
+            .pipelineMode = PipelineMode::Off,
+            .frameMissed = false,
+    });
+    unpipelined.recordFrame(FrameSample{
+            .timestamp = start + 2s + 1ns,
+            .cpuTime = 9ms,
+            .gpuTime = 7ms,
+            .pipelineMode = PipelineMode::Off,
+            .frameMissed = true,
+    });
+    ASSERT_TRUE(unpipelined.hasEnoughSamples());
+    EXPECT_EQ(unpipelined.getAverageFrameTime().getCpuTime(), 7ms);
+    EXPECT_EQ(unpipelined.getAverageFrameTime().getGpuTime(), 5ms);
+    EXPECT_EQ(unpipelined.getMissedFramePercent(), 33);
+}

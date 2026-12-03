@@ -160,6 +160,19 @@ public:
         }
     }
 
+    // Records a raw per-frame measurement, attaching completed GPU time and
+    // any GPU deadline miss to the prior pending sample when pipelining is on.
+    void recordFrame(const FrameSample& sample) {
+        if (sample.pipelineMode == PipelineMode::On) {
+            completeLastPipelinedFrame(sample.gpuTime, sample.previousFrameMissed);
+            add(FrameDuration::withPendingGpu(sample.cpuTime, sample.frameMissed),
+                sample.timestamp);
+        } else {
+            add(FrameDuration(sample.cpuTime, sample.gpuTime, sample.frameMissed),
+                sample.timestamp);
+        }
+    }
+
     bool hasEnoughSamples() const {
         return (!mFrames.empty()) &&
                 (mFrames.back().first - mFrames.front().first > FRAME_DURATION_SAMPLE_SECONDS);

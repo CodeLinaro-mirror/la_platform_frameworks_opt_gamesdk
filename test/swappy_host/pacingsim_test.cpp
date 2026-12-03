@@ -36,8 +36,8 @@ namespace {
 
 using namespace std::chrono_literals;
 using swappy::ClassicPacingImplementation;
-using swappy::FrameDuration;
 using swappy::FrameDurations;
+using swappy::FrameSample;
 using swappy::PacingResult;
 using swappy::PipelineMode;
 using swappy::RefreshRateVote;
@@ -227,18 +227,25 @@ private:
         if (cpuMissed || fenceWaitMissed) {
             ++mMissedFrames;
         }
+        bool frameMissed = cpuMissed || fenceWaitMissed;
+        bool previousFrameMissed = false;
         if (mPipelineMode == PipelineMode::On) {
-            bool previousFrameMissed = fenceWaitMissed;
+            frameMissed = cpuMissed;
+            previousFrameMissed = fenceWaitMissed;
             if (!previousFrameMissed && cpuMissed && gpuTime > 0ns) {
                 const auto currentSwapDuration = effectiveFramePeriod();
                 previousFrameMissed = currentSwapDuration > 0ns &&
                         gpuTime > currentSwapDuration + swappy::DURATION_ROUNDING_MARGIN;
             }
-            mDurations.completeLastPipelinedFrame(gpuTime, previousFrameMissed);
-            mDurations.add(FrameDuration::withPendingGpu(cpuTime, cpuMissed), mNow);
-        } else {
-            mDurations.add(FrameDuration{cpuTime, gpuTime, cpuMissed || fenceWaitMissed}, mNow);
         }
+        mDurations.recordFrame(FrameSample{
+                .timestamp = mNow,
+                .cpuTime = cpuTime,
+                .gpuTime = gpuTime,
+                .pipelineMode = mPipelineMode,
+                .frameMissed = frameMissed,
+                .previousFrameMissed = previousFrameMissed,
+        });
     }
 
     [[nodiscard]] VotableRefreshPeriods votablePeriods() const noexcept {

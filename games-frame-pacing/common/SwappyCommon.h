@@ -128,12 +128,9 @@ public:
     void enableBlockingWait(bool enable);
 
 private:
-    // Aliased so the member declarations below can reference them unqualified.
-    using FrameDuration = ::swappy::FrameDuration;
-    using FrameDurations = ::swappy::FrameDurations;
-
-    void addFrameDuration(FrameDuration duration, PipelineMode swapPipelineMode,
-                          bool previousFrameMissed);
+    void recordFrameSample(std::chrono::nanoseconds cpuTime, std::chrono::nanoseconds gpuTime,
+                           PipelineMode swapPipelineMode, bool frameMissed,
+                           bool previousFrameMissed);
     std::chrono::nanoseconds wakeClient(Clock::time_point wakeDeadline,
                                         std::optional<std::chrono::nanoseconds> sfToVsyncDelay);
 

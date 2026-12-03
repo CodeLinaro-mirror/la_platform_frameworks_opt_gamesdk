@@ -40,4 +40,17 @@ inline constexpr std::chrono::nanoseconds DURATION_ROUNDING_MARGIN = std::chrono
 inline constexpr std::chrono::nanoseconds DEFAULT_AUTO_SWAP_INTERVAL_THRESHOLD =
         std::chrono::milliseconds(50);
 
+// Raw per-frame timing measurement produced by SwappyCommon::waitForNextFrame()
+// and delivered to PacingImplementation::onFrameCompleted().
+struct FrameSample {
+    std::chrono::steady_clock::time_point timestamp{};
+    std::chrono::nanoseconds cpuTime{0};
+    // In PipelineMode::On, GPU duration of the previous frame (-1 ns when
+    // still in flight); in PipelineMode::Off, GPU duration of this frame.
+    std::chrono::nanoseconds gpuTime{-1};
+    PipelineMode pipelineMode = PipelineMode::On;
+    bool frameMissed = false;
+    bool previousFrameMissed = false;
+};
+
 } // namespace swappy
