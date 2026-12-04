@@ -35,6 +35,7 @@ using namespace std::chrono_literals;
 using swappy::ClassicPacingImplementation;
 using swappy::FrameSample;
 using swappy::PacingResult;
+using swappy::PacingState;
 using swappy::PipelineMode;
 using swappy::RefreshRateVote;
 using swappy::TimingChange;
@@ -145,7 +146,7 @@ public:
     }
 
     [[nodiscard]] int32_t autoSwapInterval() const noexcept {
-        return mAutoSwapInterval;
+        return mPacingState.swapInterval;
     }
 
     [[nodiscard]] std::chrono::nanoseconds refreshPeriod() const noexcept {
@@ -174,7 +175,7 @@ public:
 
 private:
     [[nodiscard]] std::chrono::nanoseconds effectiveFramePeriod() const noexcept {
-        return mRefreshPeriod * mAutoSwapInterval;
+        return mRefreshPeriod * mPacingState.swapInterval;
     }
 
     void stepFrame(const FrameWorkSample& sample) {
@@ -190,7 +191,7 @@ private:
         updateDisplayTimings();
 
         const auto frameElapsed = mNow - frameBegin;
-        const auto peakBusy = mPipelineMode == PipelineMode::On
+        const auto peakBusy = mPacingState.pipelineMode == PipelineMode::On
                 ? std::max(sample.peakCpuWork, sample.peakGpuWork)
                 : (sample.peakCpuWork + sample.peakGpuWork);
         mGovernor.onFrameCompleted(peakBusy, frameElapsed);
@@ -203,12 +204,12 @@ private:
         const auto cpuTime = mStartFrameTime.has_value() ? (mNow - *mStartFrameTime) : 0ns;
         int lateFrames = 0;
         bool cpuMissed = false;
-        if (mRefreshPeriod * mAutoSwapInterval <= kAutoSwapIntervalThreshold) {
+        if (mRefreshPeriod * mPacingState.swapInterval <= kAutoSwapIntervalThreshold) {
             while (mCurrentVsync < mTargetVsync) {
                 advanceOneVsync();
             }
             cpuMissed = mCurrentVsync > mTargetVsync;
-            while (!mGpuQueue.lastFrameIsComplete(mNow, mPipelineMode)) {
+            while (!mGpuQueue.lastFrameIsComplete(mNow, mPacingState.pipelineMode)) {
                 ++lateFrames;
                 advanceOneVsync();
             }
@@ -216,7 +217,7 @@ private:
             cpuMissed = mCurrentVsync > mTargetVsync;
         }
 
-        const auto gpuTime = mGpuQueue.lastFrameIsComplete(mNow, mPipelineMode)
+        const auto gpuTime = mGpuQueue.lastFrameIsComplete(mNow, mPacingState.pipelineMode)
                 ? mGpuQueue.lastFenceTime(mNow)
                 : -1ns;
         const bool fenceWaitMissed = lateFrames > 0;
@@ -225,7 +226,7 @@ private:
         }
         bool frameMissed = cpuMissed || fenceWaitMissed;
         bool previousFrameMissed = false;
-        if (mPipelineMode == PipelineMode::On) {
+        if (mPacingState.pipelineMode == PipelineMode::On) {
             frameMissed = cpuMissed;
             previousFrameMissed = fenceWaitMissed;
             if (!previousFrameMissed && cpuMissed && gpuTime > 0ns) {
@@ -238,7 +239,7 @@ private:
                 .timestamp = mNow,
                 .cpuTime = cpuTime,
                 .gpuTime = gpuTime,
-                .pipelineMode = mPipelineMode,
+                .pipelineMode = mPacingState.pipelineMode,
                 .frameMissed = frameMissed,
                 .previousFrameMissed = previousFrameMissed,
         });
@@ -261,14 +262,14 @@ private:
     }
 
     void updateSwapInterval() {
-        const int32_t previousInterval = mAutoSwapInterval;
+        const int32_t previousInterval = mPacingState.swapInterval;
         const PacingResult result =
-                mPacing.updateSwapInterval(mAutoSwapInterval, mPipelineMode, mRefreshPeriod,
-                                           mSwapDuration, kAutoSwapIntervalThreshold,
+                mPacing.updateSwapInterval(mPacingState.swapInterval, mPacingState.pipelineMode,
+                                           mRefreshPeriod, mSwapDuration,
+                                           kAutoSwapIntervalThreshold,
                                            /*pipelineModeAutoMode=*/true, votablePeriods());
-        mAutoSwapInterval = result.autoSwapInterval;
-        mPipelineMode = result.pipelineMode;
-        if (result.configChanged && mAutoSwapInterval != previousInterval) {
+        mPacingState = result.state;
+        if (result.configChanged && mPacingState.swapInterval != previousInterval) {
             ++mIntervalTransitions;
         }
         applyVote(result.vote);
@@ -301,7 +302,7 @@ private:
         }
         mTimingSettingsNeedUpdate = false;
 
-        const int32_t previousInterval = mAutoSwapInterval;
+        const int32_t previousInterval = mPacingState.swapInterval;
         const bool panelPeriodChanged = newPeriod != mRefreshPeriod;
         const TimingChange change{
                 .oldRefreshPeriod = mRefreshPeriod,
@@ -316,19 +317,18 @@ private:
             ++mPanelTransitions;
         }
 
-        const PacingResult timingResult =
-                mPacing.onDisplayTimingsChanged(mAutoSwapInterval, mPipelineMode, change,
-                                                votablePeriods());
-        mAutoSwapInterval = timingResult.autoSwapInterval;
-        mPipelineMode = timingResult.pipelineMode;
+        const PacingResult timingResult = mPacing.onDisplayTimingsChanged(mPacingState.swapInterval,
+                                                                          mPacingState.pipelineMode,
+                                                                          change, votablePeriods());
+        mPacingState = timingResult.state;
         applyVote(timingResult.vote);
-        if (mAutoSwapInterval != previousInterval) {
+        if (mPacingState.swapInterval != previousInterval) {
             ++mIntervalTransitions;
         }
     }
 
     void startFrame() {
-        mTargetVsync = mCurrentVsync + mAutoSwapInterval;
+        mTargetVsync = mCurrentVsync + mPacingState.swapInterval;
         mStartFrameTime = mNow;
     }
 
@@ -346,8 +346,7 @@ private:
     std::optional<std::chrono::steady_clock::time_point> mStartFrameTime;
     int64_t mCurrentVsync = 0;
     int64_t mTargetVsync = 0;
-    int32_t mAutoSwapInterval = 1;
-    PipelineMode mPipelineMode = PipelineMode::On;
+    PacingState mPacingState{};
     bool mTimingSettingsNeedUpdate = true;
 
     int mIntervalTransitions = 0;

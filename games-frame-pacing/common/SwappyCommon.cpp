@@ -42,7 +42,6 @@ SwappyCommon::SwappyCommon(std::unique_ptr<SwappyPlatform> platform, const Clock
         mClock(clock),
         mCurrentFrameTimestamp(mClock.now()),
         mMeasuredSwapDuration(nanoseconds(0)),
-        mAutoSwapInterval(1),
         mPresentationTime(mClock.now()),
         mValid(false),
         mCPUTracer(mClock) {
@@ -141,7 +140,7 @@ void SwappyCommon::onChoreographer(int64_t /*frameTimeNanos*/) {
 bool SwappyCommon::isAutoSwapWithinThresholdLocked() const {
     const AutoSwapBounds bounds = autoSwapBounds(mCommonSettings.refreshPeriod, mSwapDuration,
                                                  mAutoSwapIntervalThreshold);
-    return mNextAutoSwapIntervalThreshold > 0ns && mAutoSwapInterval <= bounds.ceiling;
+    return mNextAutoSwapIntervalThreshold > 0ns && mPacingState.swapInterval <= bounds.ceiling;
 }
 
 bool SwappyCommon::waitForNextFrame(const SwapHandlers& h) {
@@ -156,7 +155,7 @@ bool SwappyCommon::waitForNextFrame(const SwapHandlers& h) {
     bool localBlockingWaitEnabled;
     {
         std::lock_guard<std::mutex> lock(mMutex);
-        localPipelineMode = mActiveSwapPipelineMode.value_or(mPipelineMode);
+        localPipelineMode = mActiveSwapPipelineMode.value_or(mPacingState.pipelineMode);
         localFramePacingEnabled = mFramePacingEnabled;
         // We do the blocking wait when pacing or request by the app when not
         // pacing.
@@ -292,7 +291,8 @@ std::optional<PacingResult> SwappyCommon::applyPendingTimingSettingsLocked() {
     TRACE_INT("mSwapDuration", mSwapDuration.count());
     TRACE_INT("mCommonSettings.refreshPeriod", mCommonSettings.refreshPeriod.count());
 
-    return mPacingImpl->onDisplayTimingsChanged(mAutoSwapInterval, mPipelineMode, change,
+    return mPacingImpl->onDisplayTimingsChanged(mPacingState.swapInterval,
+                                                mPacingState.pipelineMode, change,
                                                 votableRefreshPeriods());
 }
 
@@ -305,8 +305,8 @@ void SwappyCommon::onPreSwap(const SwapHandlers& h) {
     bool nonPipelinePresentationTimeNeeded;
     {
         std::lock_guard<std::mutex> lock(mMutex);
-        mActiveSwapPipelineMode = mPipelineMode;
-        pipelineMode = mPipelineMode;
+        mActiveSwapPipelineMode = mPacingState.pipelineMode;
+        pipelineMode = mPacingState.pipelineMode;
         nonPipelinePresentationTimeNeeded = mFramePacingEnabled &&
                 (!mAutoSwapIntervalEnabled || isAutoSwapWithinThresholdLocked());
     }
@@ -331,7 +331,7 @@ void SwappyCommon::onPostSwap(const SwapHandlers& h) {
     PipelineMode swapPipelineMode;
     {
         std::lock_guard<std::mutex> lock(mMutex);
-        swapPipelineMode = mActiveSwapPipelineMode.value_or(mPipelineMode);
+        swapPipelineMode = mActiveSwapPipelineMode.value_or(mPacingState.pipelineMode);
     }
     if (swapPipelineMode == PipelineMode::Off) {
         waitForNextFrame(h);
@@ -358,11 +358,12 @@ TraceSettingsSnapshot SwappyCommon::buildTraceSettingsSnapshot() {
         std::lock_guard<std::mutex> lock(mMutex);
         snap.swapDurationNs = mSwapDuration.count();
         snap.refreshPeriodNs = mCommonSettings.refreshPeriod.count();
-        snap.targetPeriodNs = static_cast<int64_t>(mAutoSwapInterval) * snap.refreshPeriodNs;
-        snap.autoSwapInterval = mAutoSwapInterval;
+        snap.targetPeriodNs =
+                static_cast<int64_t>(mPacingState.swapInterval) * snap.refreshPeriodNs;
+        snap.autoSwapInterval = mPacingState.swapInterval;
         snap.autoSwapIntervalEnabled = mAutoSwapIntervalEnabled;
         snap.autoPipelineMode = mPipelineModeAutoMode;
-        snap.pipelineMode = mPipelineMode;
+        snap.pipelineMode = mPacingState.pipelineMode;
         snap.framePacingEnabled = mFramePacingEnabled;
         snap.blockingWaitEnabled = mBlockingWaitEnabled;
         snap.autoSwapIntervalThresholdNs = mAutoSwapIntervalThreshold.count();
@@ -392,12 +393,12 @@ void SwappyCommon::updateMeasuredSwapDuration(nanoseconds duration) {
 
 nanoseconds SwappyCommon::getSwapDuration() const {
     std::lock_guard<std::mutex> lock(mMutex);
-    return mAutoSwapInterval * mCommonSettings.refreshPeriod;
+    return mPacingState.swapInterval * mCommonSettings.refreshPeriod;
 }
 
 SwappyCommon::PipelineMode SwappyCommon::getCurrentPipelineMode() const {
     std::lock_guard<std::mutex> lock(mMutex);
-    return mActiveSwapPipelineMode.value_or(mPipelineMode);
+    return mActiveSwapPipelineMode.value_or(mPacingState.pipelineMode);
 }
 
 nanoseconds SwappyCommon::getRefreshPeriod() const {
@@ -430,7 +431,8 @@ bool SwappyCommon::updatePacing() {
                         "ANativeWindow not configured, frame rate will not be "
                         "reported to Android platform");
 
-    const nanoseconds swapDurationBefore = mAutoSwapInterval * mCommonSettings.refreshPeriod;
+    const nanoseconds swapDurationBefore =
+            mPacingState.swapInterval * mCommonSettings.refreshPeriod;
 
     if (mFramePacingToggleRequested) {
         mFramePacingEnabled = !mFramePacingEnabled;
@@ -451,7 +453,8 @@ bool SwappyCommon::updatePacing() {
         result = std::move(*timingResult);
         traceAllCounters = true;
     } else if (mAutoSwapIntervalEnabled) {
-        result = mPacingImpl->updateSwapInterval(mAutoSwapInterval, mPipelineMode,
+        result = mPacingImpl->updateSwapInterval(mPacingState.swapInterval,
+                                                 mPacingState.pipelineMode,
                                                  mCommonSettings.refreshPeriod, mSwapDuration,
                                                  mAutoSwapIntervalThreshold, mPipelineModeAutoMode,
                                                  votableRefreshPeriods());
@@ -461,23 +464,23 @@ bool SwappyCommon::updatePacing() {
         return false;
     }
 
-    const bool swapIntervalChanged = result->autoSwapInterval != mAutoSwapInterval;
-    const bool pipelineModeChanged = result->pipelineMode != mPipelineMode;
+    const PacingState previousState = mPacingState;
+    const bool swapIntervalChanged = result->state.swapInterval != previousState.swapInterval;
+    const bool pipelineModeChanged = result->state.pipelineMode != previousState.pipelineMode;
 
     // Applied unconditionally: swapSlower() can restore pipelining without
     // reporting a config change.
-    mAutoSwapInterval = result->autoSwapInterval;
-    mPipelineMode = result->pipelineMode;
+    mPacingState = result->state;
 
     if (traceAllCounters || swapIntervalChanged) {
         TRACE_INT("Swappy.TargetPeriodNs",
-                  (mAutoSwapInterval * mCommonSettings.refreshPeriod).count());
+                  (mPacingState.swapInterval * mCommonSettings.refreshPeriod).count());
     }
     if (traceAllCounters || result->configChanged || pipelineModeChanged) {
-        TRACE_INT("mPipelineMode", static_cast<int>(mPipelineMode));
+        TRACE_INT("mPipelineMode", static_cast<int>(mPacingState.pipelineMode));
     }
     if (traceAllCounters || result->configChanged) {
-        TRACE_INT("mAutoSwapInterval", mAutoSwapInterval);
+        TRACE_INT("mAutoSwapInterval", mPacingState.swapInterval);
     }
     applyRefreshRateVote(result->vote);
 
@@ -485,7 +488,7 @@ bool SwappyCommon::updatePacing() {
     // paced period moves (2 * 8,333,333 ns and 16,666,667 ns are the same 60
     // FPS cadence).
     const bool pacedPeriodChanged =
-            std::chrono::abs(mAutoSwapInterval * mCommonSettings.refreshPeriod -
+            std::chrono::abs(mPacingState.swapInterval * mCommonSettings.refreshPeriod -
                              swapDurationBefore) > DURATION_ROUNDING_MARGIN;
     return result->configChanged || pacedPeriodChanged;
 }
@@ -594,10 +597,10 @@ void SwappyCommon::setAutoSwapInterval(bool enabled) {
     mAutoSwapIntervalEnabled = enabled;
     mPacingImpl->onAutoSwapIntervalChanged();
 
-    // non pipeline mode is not supported when auto mode is disabled
+    // Non-pipeline mode and any auto-only directives are disabled with auto mode.
     if (!enabled) {
-        mPipelineMode = PipelineMode::On;
-        TRACE_INT("mPipelineMode", static_cast<int>(mPipelineMode));
+        mPacingState = PacingState{.swapInterval = mPacingState.swapInterval};
+        TRACE_INT("mPipelineMode", static_cast<int>(mPacingState.pipelineMode));
     }
 }
 
@@ -606,8 +609,8 @@ void SwappyCommon::setAutoPipelineMode(bool enabled) {
     mPipelineModeAutoMode = enabled;
     TRACE_INT("mPipelineModeAutoMode", mPipelineModeAutoMode);
     if (!enabled) {
-        mPipelineMode = PipelineMode::On;
-        TRACE_INT("mPipelineMode", static_cast<int>(mPipelineMode));
+        mPacingState.pipelineMode = PipelineMode::On;
+        TRACE_INT("mPipelineMode", static_cast<int>(mPacingState.pipelineMode));
     }
 }
 
@@ -682,22 +685,20 @@ void SwappyCommon::startFrame() {
     bool waitFrame = false;
 
     nanoseconds refreshPeriod;
-    int32_t autoSwapInterval;
-    PipelineMode pipelineMode;
+    PacingState pacingState;
     {
         std::lock_guard<std::mutex> lock(mMutex);
         refreshPeriod = mCommonSettings.refreshPeriod;
-        autoSwapInterval = mAutoSwapInterval;
-        pipelineMode = mPipelineMode;
+        pacingState = mPacingState;
     }
 
-    const int intervals = (pipelineMode == PipelineMode::On) ? 2 : 1;
+    const int intervals = (pacingState.pipelineMode == PipelineMode::On) ? 2 : 1;
 
     // Use frame statistics to fix any buffer stuffing
     const int32_t bufferStuffingFixWait = mBufferStuffingFixWait.load(std::memory_order_relaxed);
     if (bufferStuffingFixWait > 0 && mLastLatencyRecorded) {
         int32_t lastLatency = mLastLatencyRecorded();
-        int expectedLatency = autoSwapInterval * intervals;
+        int expectedLatency = pacingState.swapInterval * intervals;
         if (sfToVsyncDelay && refreshPeriod > 0ns) {
             expectedLatency += *sfToVsyncDelay / refreshPeriod;
         }
@@ -718,7 +719,7 @@ void SwappyCommon::startFrame() {
             TRACE_INT("BufferStuffingFix", mBufferStuffingFixCounter);
         }
     }
-    mTargetFrame = currentFrame + autoSwapInterval;
+    mTargetFrame = currentFrame + pacingState.swapInterval;
     if (waitFrame) mTargetFrame += 1;
 
     // If available, use the SF to Vsync delay to target the specific
@@ -731,7 +732,8 @@ void SwappyCommon::startFrame() {
     // We compute the target time as now
     //   + the time the buffer will be on the GPU and in the queue to the
     //   compositor (1 swap period)
-    mPresentationTime = currentFrameTimestamp + (autoSwapInterval * intervals) * refreshPeriod;
+    mPresentationTime =
+            currentFrameTimestamp + (pacingState.swapInterval * intervals) * refreshPeriod;
 
     mStartFrameTime = mClock.now();
     mCPUTracer.startTrace();

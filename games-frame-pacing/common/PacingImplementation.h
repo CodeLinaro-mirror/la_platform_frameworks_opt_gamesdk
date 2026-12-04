@@ -59,9 +59,23 @@ struct TimingChange {
     bool autoSwapIntervalEnabled = true;
 };
 
-struct PacingResult {
-    int32_t autoSwapInterval = 1;
+// Strategy-controlled pacing configuration applied by SwappyCommon to pace
+// subsequent frames. Kept separate from one-shot side effects in PacingResult
+// so callers can store and replace it as a unit.
+struct PacingState {
+    int32_t swapInterval = 1;
     PipelineMode pipelineMode = PipelineMode::On;
+
+    bool operator==(const PacingState& other) const noexcept {
+        return swapInterval == other.swapInterval && pipelineMode == other.pipelineMode;
+    }
+    bool operator!=(const PacingState& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+struct PacingResult {
+    PacingState state;
     bool configChanged = false;
     RefreshRateVote vote;
 };
