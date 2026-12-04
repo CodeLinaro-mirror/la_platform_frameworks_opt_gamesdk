@@ -22,10 +22,10 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 #include "CPUTracer.h"
 #include "ChoreographerFilter.h"
@@ -198,15 +198,27 @@ private:
     std::optional<Clock::time_point> mStartFrameTime;
 
     struct SwappyTracerCallbacks {
-        std::list<Tracer<>> preWait;
-        std::list<Tracer<int64_t, int64_t>> postWait;
-        std::list<Tracer<>> preSwapBuffers;
-        std::list<Tracer<int64_t>> postSwapBuffers;
-        std::list<Tracer<int32_t, int64_t>> startFrame;
-        std::list<Tracer<>> swapIntervalChanged;
+        std::vector<Tracer<>> preWait;
+        std::vector<Tracer<int64_t, int64_t>> postWait;
+        std::vector<Tracer<>> preSwapBuffers;
+        std::vector<Tracer<int64_t>> postSwapBuffers;
+        std::vector<Tracer<int32_t, int64_t>> startFrame;
+        std::vector<Tracer<>> swapIntervalChanged;
     };
 
-    SwappyTracerCallbacks mInjectedTracers;
+    // Returns the tracers to run, or nullptr if no tracer was ever injected.
+    [[nodiscard]] std::shared_ptr<const SwappyTracerCallbacks> injectedTracers() const
+            EXCLUDES(mTracerMutex);
+
+    // App threads inject and remove tracers while the render thread runs them.
+    // Each change publishes a new immutable set, and the render thread runs the
+    // set it loaded without holding mTracerMutex. A tracer can therefore call
+    // back into Swappy, and removing a tracer never waits for one that is
+    // running, so the remover may hold a lock that the tracer also takes. The
+    // cost is that a tracer removed from another thread can still run once more,
+    // from a callback that had already loaded the previous set.
+    mutable std::mutex mTracerMutex;
+    std::shared_ptr<const SwappyTracerCallbacks> mInjectedTracers GUARDED_BY(mTracerMutex);
 
     int32_t mTargetFrame = 0;
     Clock::time_point mPresentationTime;

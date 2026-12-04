@@ -535,6 +535,113 @@ TEST_F(SwappyCommonHostTest, TracerCallbacksInvokeAndRemoveCleanly) {
     EXPECT_EQ(counts.startFrame, 1);
 }
 
+// App threads inject and remove tracers (Tuning Fork injects its tracer from the thread that
+// initializes it) while the render thread runs them; swappy_host_tsan_test checks that both
+// sides are synchronized.
+TEST_F(SwappyCommonHostTest, TracerInjectionFromAppThreadDuringFramesIsDataRaceFree) {
+    auto state = std::make_shared<PlatformSharedState>();
+    state->initialSettings = makeSettings(kFastTickPeriod);
+    state->initialSettings.appVsyncOffset = 0ns;
+    state->initialSettings.sfVsyncOffset = 0ns;
+    Settings::getInstance()->setSwapDuration(kFastTickPeriod.count());
+
+    SwappyCommon swappy(std::make_unique<FakeSwappyPlatform>(state));
+    ASSERT_TRUE(swappy.isValid());
+    swappy.setMaxAutoSwapDuration(0ns);
+
+    std::atomic<int> callbackCount{0};
+    const auto count = [](void* data) {
+        static_cast<std::atomic<int>*>(data)->fetch_add(1, std::memory_order_relaxed);
+    };
+    SwappyTracer tracer{};
+    tracer.userData = &callbackCount;
+    tracer.preWait = count;
+    tracer.postWait = [](void* data, int64_t, int64_t) {
+        static_cast<std::atomic<int>*>(data)->fetch_add(1, std::memory_order_relaxed);
+    };
+    tracer.preSwapBuffers = count;
+    tracer.postSwapBuffers = [](void* data, int64_t) {
+        static_cast<std::atomic<int>*>(data)->fetch_add(1, std::memory_order_relaxed);
+    };
+    tracer.startFrame = [](void* data, int, int64_t) {
+        static_cast<std::atomic<int>*>(data)->fetch_add(1, std::memory_order_relaxed);
+    };
+    tracer.swapIntervalChanged = count;
+
+    std::atomic<bool> injectorReady{false};
+    std::atomic<bool> startSignal{false};
+    std::atomic<bool> stopSignal{false};
+    std::thread injector([&swappy, &tracer, &injectorReady, &startSignal, &stopSignal] {
+        injectorReady.store(true, std::memory_order_release);
+        while (!startSignal.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        do {
+            swappy.addTracerCallbacks(tracer);
+            swappy.removeTracerCallbacks(tracer);
+        } while (!stopSignal.load(std::memory_order_acquire));
+    });
+
+    const auto handlers = readySwapHandlers(200us);
+    while (!injectorReady.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    startSignal.store(true, std::memory_order_release);
+    for (int i = 0; i < 256; ++i) {
+        swappy.onPreSwap(handlers);
+        swappy.onPostSwap(handlers);
+    }
+    stopSignal.store(true, std::memory_order_release);
+    injector.join();
+
+    // The injector removed its tracer last, and no frame is in flight, so it never runs again.
+    const int countAfterRemoval = callbackCount.load(std::memory_order_relaxed);
+    swappy.onPreSwap(handlers);
+    swappy.onPostSwap(handlers);
+    EXPECT_EQ(callbackCount.load(std::memory_order_relaxed), countAfterRemoval);
+}
+
+// A tracer may remove itself, or inject another tracer, from inside its own callback.
+TEST_F(SwappyCommonHostTest, TracerCanRemoveItselfAndInjectAnotherFromItsCallback) {
+    auto state = std::make_shared<PlatformSharedState>();
+    SwappyCommon swappy(std::make_unique<FakeSwappyPlatform>(state));
+    ASSERT_TRUE(swappy.isValid());
+    swappy.setMaxAutoSwapDuration(0ns);
+    // Stay pipelined so that preWait runs before preSwapBuffers in every frame.
+    swappy.setAutoPipelineMode(false);
+
+    struct Reentrant {
+        SwappyCommon* swappy = nullptr;
+        SwappyTracer self{};
+        SwappyTracer other{};
+        int selfCalls = 0;
+        int otherCalls = 0;
+    };
+    Reentrant reentrant;
+    reentrant.swappy = &swappy;
+    reentrant.other.userData = &reentrant;
+    reentrant.other.preSwapBuffers = [](void* data) {
+        ++static_cast<Reentrant*>(data)->otherCalls;
+    };
+    reentrant.self.userData = &reentrant;
+    reentrant.self.preWait = [](void* data) {
+        auto* r = static_cast<Reentrant*>(data);
+        ++r->selfCalls;
+        r->swappy->removeTracerCallbacks(r->self);
+        r->swappy->addTracerCallbacks(r->other);
+    };
+
+    swappy.addTracerCallbacks(reentrant.self);
+    const auto handlers = readySwapHandlers();
+    for (int i = 0; i < 3; ++i) {
+        swappy.onPreSwap(handlers);
+        swappy.onPostSwap(handlers);
+    }
+
+    EXPECT_EQ(reentrant.selfCalls, 1);
+    EXPECT_EQ(reentrant.otherCalls, 3);
+}
+
 class SimulatedSwappyHarness {
 public:
     explicit SimulatedSwappyHarness(SwappyCommonSettings settings = makeSettings(),
