@@ -61,7 +61,7 @@ namespace swappy {
 
 std::string to_string(int n) {
     constexpr int kBufSize = 12; // strlen("−2147483648")+1
-    static char buf[kBufSize];
+    char buf[kBufSize];
     snprintf(buf, kBufSize, "%d", n);
     return buf;
 }
