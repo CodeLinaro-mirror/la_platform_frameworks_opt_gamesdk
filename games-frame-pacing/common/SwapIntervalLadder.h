@@ -23,6 +23,7 @@
 #include <optional>
 
 #include "FrameDurations.h"
+#include "PacingTypes.h"
 
 // Swappy's swap interval ladder: given an averaged frame time and a miss rate,
 // decide whether to swap slower, swap faster, or drop out of pipeline mode.
@@ -43,11 +44,6 @@
 
 namespace swappy {
 
-// Added when comparing a duration against a refresh-period multiple, to absorb
-// the sub-microsecond error in a measured period. Distinct from FRAME_MARGIN:
-// this one is about arithmetic noise, FRAME_MARGIN is a safety budget.
-inline constexpr std::chrono::nanoseconds DURATION_ROUNDING_MARGIN = std::chrono::microseconds(1);
-
 // Pipelining is turned off only if the frame fits with this much room to spare,
 // as a percentage. Turning it off is hard to undo cheaply, so the test is
 // deliberately conservative.
@@ -60,11 +56,6 @@ inline constexpr int FRAME_DROP_THRESHOLD = 10; // 10%
 // Slack allowed when deciding whether a frame time divides evenly into a
 // refresh period.
 inline constexpr std::chrono::nanoseconds REFRESH_RATE_MARGIN = std::chrono::nanoseconds(500);
-
-// Default auto-swap ceiling (20 fps), used until the app sets a max auto swap
-// interval.
-inline constexpr std::chrono::nanoseconds DEFAULT_AUTO_SWAP_INTERVAL_THRESHOLD =
-        std::chrono::milliseconds(50);
 
 // The part of Swappy's state that the ladder owns.
 struct LadderState {

@@ -30,8 +30,6 @@
 #include "CPUTracer.h"
 #include "ChoreographerFilter.h"
 #include "Clock.h"
-#include "DisplayRateController.h"
-#include "FrameDurations.h"
 #include "PacingImplementation.h"
 #include "RefreshPeriodSet.h"
 #include "Settings.h"
@@ -129,12 +127,9 @@ public:
     void enableBlockingWait(bool enable);
 
 private:
-    // Aliased so the member declarations below can reference them unqualified.
-    using FrameDuration = ::swappy::FrameDuration;
-    using FrameDurations = ::swappy::FrameDurations;
-
-    void addFrameDuration(FrameDuration duration, PipelineMode swapPipelineMode,
-                          bool previousFrameMissed);
+    void recordFrameSample(std::chrono::nanoseconds cpuTime, std::chrono::nanoseconds gpuTime,
+                           PipelineMode swapPipelineMode, bool frameMissed,
+                           bool previousFrameMissed);
     std::chrono::nanoseconds wakeClient(Clock::time_point wakeDeadline,
                                         std::optional<std::chrono::nanoseconds> sfToVsyncDelay);
 
@@ -191,8 +186,6 @@ private:
     std::atomic<std::chrono::nanoseconds> mMeasuredSwapDuration;
 
     Clock::time_point mSwapTime{};
-
-    FrameDurations mFrameDurations GUARDED_BY(mMutex);
 
     bool mAutoSwapIntervalEnabled GUARDED_BY(mMutex) = true;
     bool mPipelineModeAutoMode GUARDED_BY(mMutex) = true;

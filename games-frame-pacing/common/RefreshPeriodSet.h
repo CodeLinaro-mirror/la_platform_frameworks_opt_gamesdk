@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <map>
 
-#include "SwapIntervalLadder.h"
+#include "PacingTypes.h"
 
 namespace swappy {
 

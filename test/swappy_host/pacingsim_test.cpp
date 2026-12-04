@@ -24,11 +24,8 @@
 #include <vector>
 
 #include "ClassicPacingImpl.h"
-#include "DisplayRateController.h"
-#include "FrameDurations.h"
 #include "SimulatedDisplayPanel.h"
 #include "SimulatedGpuQueue.h"
-#include "SwapIntervalLadder.h"
 #include "gtest/gtest.h"
 #include "swappy/swappy_common.h"
 
@@ -36,8 +33,7 @@ namespace {
 
 using namespace std::chrono_literals;
 using swappy::ClassicPacingImplementation;
-using swappy::FrameDuration;
-using swappy::FrameDurations;
+using swappy::FrameSample;
 using swappy::PacingResult;
 using swappy::PipelineMode;
 using swappy::RefreshRateVote;
@@ -173,7 +169,7 @@ public:
     }
 
     [[nodiscard]] std::chrono::nanoseconds simulatedDuration() const noexcept {
-        return mNow - FrameDurations::TimePoint{};
+        return mNow - std::chrono::steady_clock::time_point{};
     }
 
 private:
@@ -182,7 +178,7 @@ private:
     }
 
     void stepFrame(const FrameWorkSample& sample) {
-        const FrameDurations::TimePoint frameBegin = mNow;
+        const std::chrono::steady_clock::time_point frameBegin = mNow;
         const auto effectiveCpu = mGovernor.scaleWork(sample.peakCpuWork);
         const auto effectiveGpu = mGovernor.scaleWork(sample.peakGpuWork);
 
@@ -227,18 +223,25 @@ private:
         if (cpuMissed || fenceWaitMissed) {
             ++mMissedFrames;
         }
+        bool frameMissed = cpuMissed || fenceWaitMissed;
+        bool previousFrameMissed = false;
         if (mPipelineMode == PipelineMode::On) {
-            bool previousFrameMissed = fenceWaitMissed;
+            frameMissed = cpuMissed;
+            previousFrameMissed = fenceWaitMissed;
             if (!previousFrameMissed && cpuMissed && gpuTime > 0ns) {
                 const auto currentSwapDuration = effectiveFramePeriod();
                 previousFrameMissed = currentSwapDuration > 0ns &&
                         gpuTime > currentSwapDuration + swappy::DURATION_ROUNDING_MARGIN;
             }
-            mDurations.completeLastPipelinedFrame(gpuTime, previousFrameMissed);
-            mDurations.add(FrameDuration::withPendingGpu(cpuTime, cpuMissed), mNow);
-        } else {
-            mDurations.add(FrameDuration{cpuTime, gpuTime, cpuMissed || fenceWaitMissed}, mNow);
         }
+        mPacing.onFrameCompleted(FrameSample{
+                .timestamp = mNow,
+                .cpuTime = cpuTime,
+                .gpuTime = gpuTime,
+                .pipelineMode = mPipelineMode,
+                .frameMissed = frameMissed,
+                .previousFrameMissed = previousFrameMissed,
+        });
     }
 
     [[nodiscard]] VotableRefreshPeriods votablePeriods() const noexcept {
@@ -260,9 +263,8 @@ private:
     void updateSwapInterval() {
         const int32_t previousInterval = mAutoSwapInterval;
         const PacingResult result =
-                mPacing.updateSwapInterval(mAutoSwapInterval, mPipelineMode, mDurations,
-                                           mRefreshPeriod, mSwapDuration,
-                                           kAutoSwapIntervalThreshold,
+                mPacing.updateSwapInterval(mAutoSwapInterval, mPipelineMode, mRefreshPeriod,
+                                           mSwapDuration, kAutoSwapIntervalThreshold,
                                            /*pipelineModeAutoMode=*/true, votablePeriods());
         mAutoSwapInterval = result.autoSwapInterval;
         mPipelineMode = result.pipelineMode;
@@ -272,7 +274,7 @@ private:
         applyVote(result.vote);
     }
 
-    void advanceClockTo(FrameDurations::TimePoint target) {
+    void advanceClockTo(std::chrono::steady_clock::time_point target) {
         while (mNextVsyncTime <= target) {
             mNow = mNextVsyncTime;
             onVsyncTick();
@@ -315,8 +317,8 @@ private:
         }
 
         const PacingResult timingResult =
-                mPacing.onDisplayTimingsChanged(mAutoSwapInterval, mPipelineMode, mDurations,
-                                                change, votablePeriods());
+                mPacing.onDisplayTimingsChanged(mAutoSwapInterval, mPipelineMode, change,
+                                                votablePeriods());
         mAutoSwapInterval = timingResult.autoSwapInterval;
         mPipelineMode = timingResult.pipelineMode;
         applyVote(timingResult.vote);
@@ -336,13 +338,12 @@ private:
     SimulatedDisplayPanel mPanel;
     DutyCycleGovernorModel mGovernor;
 
-    FrameDurations mDurations;
     ClassicPacingImplementation mPacing;
     SimulatedGpuQueue mGpuQueue;
 
-    FrameDurations::TimePoint mNow{};
-    FrameDurations::TimePoint mNextVsyncTime{mConfig.initialRefreshPeriod};
-    std::optional<FrameDurations::TimePoint> mStartFrameTime;
+    std::chrono::steady_clock::time_point mNow{};
+    std::chrono::steady_clock::time_point mNextVsyncTime{mConfig.initialRefreshPeriod};
+    std::optional<std::chrono::steady_clock::time_point> mStartFrameTime;
     int64_t mCurrentVsync = 0;
     int64_t mTargetVsync = 0;
     int32_t mAutoSwapInterval = 1;
