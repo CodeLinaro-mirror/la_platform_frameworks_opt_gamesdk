@@ -80,17 +80,15 @@ public:
         };
     }
 
-    PacingResult onFramePacingReset(
-            std::chrono::nanoseconds refreshPeriod, std::chrono::nanoseconds minSwapDuration,
-            const VotableRefreshPeriods& votableRefreshPeriods = {}) override {
+    PacingResult onFramePacingReset(const PacingInputs& inputs) override {
         using namespace std::chrono_literals;
         mDurations.clear();
-        std::chrono::nanoseconds resetTarget = minSwapDuration;
+        std::chrono::nanoseconds resetTarget = inputs.swapDuration;
         if (resetTarget <= 0ns) {
-            resetTarget = refreshPeriod;
-            if (votableRefreshPeriods.periods != nullptr) {
-                const auto fastestIt = votableRefreshPeriods.periods->upper_bound(0ns);
-                if (fastestIt != votableRefreshPeriods.periods->end()) {
+            resetTarget = inputs.refreshPeriod;
+            if (inputs.votableRefreshPeriods.periods != nullptr) {
+                const auto fastestIt = inputs.votableRefreshPeriods.periods->upper_bound(0ns);
+                if (fastestIt != inputs.votableRefreshPeriods.periods->end()) {
                     resetTarget = fastestIt->first;
                 }
             }
@@ -100,41 +98,34 @@ public:
         return PacingResult{
                 .state =
                         PacingState{
-                                .swapInterval =
-                                        calculateSwapInterval(minSwapDuration, refreshPeriod),
+                                .swapInterval = calculateSwapInterval(inputs.swapDuration,
+                                                                      inputs.refreshPeriod),
                                 .pipelineMode = PipelineMode::On,
                         },
                 .configChanged = true,
-                .vote = voteRefreshPeriod(resetTarget, resetTarget, votableRefreshPeriods),
+                .vote = voteRefreshPeriod(resetTarget, resetTarget, inputs.votableRefreshPeriods),
         };
     }
 
-    PacingResult updateSwapInterval(
-            int32_t currentSwapInterval, PipelineMode currentPipelineMode,
-            std::chrono::nanoseconds refreshPeriod, std::chrono::nanoseconds swapDuration,
-            std::chrono::nanoseconds autoSwapIntervalThreshold, bool pipelineModeAutoMode,
-            const VotableRefreshPeriods& votableRefreshPeriods = {}) override {
+    PacingResult updateSwapInterval(const PacingInputs& inputs) override {
         using namespace std::chrono_literals;
 
-        const auto input = makeLadderInput(mDurations, refreshPeriod, swapDuration,
-                                           autoSwapIntervalThreshold, pipelineModeAutoMode);
+        const auto input =
+                makeLadderInput(mDurations, inputs.refreshPeriod, inputs.swapDuration,
+                                inputs.autoSwapIntervalThreshold, inputs.pipelineModeAutoMode);
         if (!input) {
             return PacingResult{
-                    .state =
-                            PacingState{
-                                    .swapInterval = currentSwapInterval,
-                                    .pipelineMode = currentPipelineMode,
-                            },
+                    .state = inputs.state,
                     .configChanged = false,
             };
         }
 
         SWAPPY_TRACE_LADDER_WINDOW(input->missedFramesPercent);
 
-        const LadderState current = {currentSwapInterval, currentPipelineMode};
+        const LadderState current = {inputs.state.swapInterval, inputs.state.pipelineMode};
         const LadderDecision decision = decideSwapInterval(current, *input);
 
-        SWAPPY_LOGV("mPipelineMode = %d", static_cast<int>(currentPipelineMode));
+        SWAPPY_LOGV("mPipelineMode = %d", static_cast<int>(inputs.state.pipelineMode));
         SWAPPY_LOGV("Average cpu frame time = %.2f",
                     (input->averageFrameTime.getCpuTime().count()) / 1e6f);
         SWAPPY_LOGV("Average gpu frame time = %.2f",
@@ -158,17 +149,17 @@ public:
                 break;
         }
 
-        if (decision.next.autoSwapInterval != currentSwapInterval) {
+        if (decision.next.autoSwapInterval != inputs.state.swapInterval) {
             SWAPPY_LOGV("Changing Swap interval to %d from %d", decision.next.autoSwapInterval,
-                        currentSwapInterval);
+                        inputs.state.swapInterval);
         }
-        if (decision.next.pipelineMode != currentPipelineMode) {
+        if (decision.next.pipelineMode != inputs.state.pipelineMode) {
             SWAPPY_LOGV("Turning %s pipelining",
                         decision.next.pipelineMode == PipelineMode::On ? "on" : "off");
         }
 
-        const AutoSwapBounds bounds =
-                autoSwapBounds(refreshPeriod, swapDuration, autoSwapIntervalThreshold);
+        const AutoSwapBounds bounds = autoSwapBounds(inputs.refreshPeriod, inputs.swapDuration,
+                                                     inputs.autoSwapIntervalThreshold);
         // Vote no slower than the paced period unless the ladder steps slower.
         // The hint carries FRAME_MARGIN, so on-time frames within 1 ms of VSYNC
         // read longer than the paced period. Late frames that miss no more than
@@ -176,15 +167,13 @@ public:
         // can drop clocks with the panel rate and lock pacing in there, so only
         // the ladder's miss check moves the panel slower. A step slower keeps the
         // measured hint, since the ladder already found that the frames miss.
-        const auto pacedPeriod = refreshPeriod * decision.next.autoSwapInterval;
+        const auto pacedPeriod = inputs.refreshPeriod * decision.next.autoSwapInterval;
         const auto targetRefreshPeriod =
                 (decision.action == LadderAction::SwapSlower || pacedPeriod <= 0ns)
                 ? decision.preferredRefreshPeriodHint
                 : std::min(decision.preferredRefreshPeriodHint, pacedPeriod);
-        const RefreshRateVote vote =
-                voteClampedRefreshPeriod(decision.next.autoSwapInterval, bounds,
-                                         targetRefreshPeriod, swapDuration,
-                                         autoSwapIntervalThreshold, votableRefreshPeriods);
+        const RefreshRateVote vote = voteClampedRefreshPeriod(decision.next.autoSwapInterval,
+                                                              bounds, targetRefreshPeriod, inputs);
 
         if (decision.configChanged) {
             mDurations.resetForNewDeadline();
@@ -201,15 +190,13 @@ public:
         };
     }
 
-    PacingResult onDisplayTimingsChanged(
-            int32_t currentSwapInterval, PipelineMode currentPipelineMode,
-            const TimingChange& change,
-            const VotableRefreshPeriods& votableRefreshPeriods = {}) override {
+    PacingResult onDisplayTimingsChanged(const PacingInputs& inputs,
+                                         const TimingChange& change) override {
         using namespace std::chrono_literals;
-        if (!change.autoSwapIntervalEnabled) {
+        if (!inputs.autoSwapIntervalEnabled) {
             mDurations.clear();
             const int32_t autoSwapInterval =
-                    calculateSwapInterval(change.swapDuration, change.newRefreshPeriod);
+                    calculateSwapInterval(inputs.swapDuration, inputs.refreshPeriod);
             return PacingResult{
                     .state =
                             PacingState{
@@ -217,8 +204,8 @@ public:
                                     .pipelineMode = PipelineMode::On,
                             },
                     .configChanged = false,
-                    .vote = voteRefreshPeriod(change.swapDuration, change.swapDuration,
-                                              votableRefreshPeriods),
+                    .vote = voteRefreshPeriod(inputs.swapDuration, inputs.swapDuration,
+                                              inputs.votableRefreshPeriods),
             };
         }
 
@@ -226,12 +213,12 @@ public:
             mDurations.clear();
         }
 
-        const auto oldPacedPeriod = change.oldRefreshPeriod * currentSwapInterval;
+        const auto oldPacedPeriod = change.oldRefreshPeriod * inputs.state.swapInterval;
         const auto pipelineFrameTime = mDurations.getAverageFrameTime().getTime(PipelineMode::On);
         const auto targetDuration =
-                pipelineFrameTime != 0ns ? pipelineFrameTime : change.swapDuration;
+                pipelineFrameTime != 0ns ? pipelineFrameTime : inputs.swapDuration;
         // Size from the frame time with FRAME_MARGIN, as the ladder does.
-        int32_t autoSwapInterval = calculateSwapInterval(targetDuration, change.newRefreshPeriod);
+        int32_t autoSwapInterval = calculateSwapInterval(targetDuration, inputs.refreshPeriod);
         // The 2 s mean includes hitches of up to 100 ms, so trust the miss rate,
         // as the ladder does, once the miss window has refilled after a ladder
         // step or threshold change. Until then the frame time keeps FRAME_MARGIN,
@@ -240,7 +227,7 @@ public:
         if (pipelineFrameTime != 0ns && settledMissPercent.has_value() &&
             *settledMissPercent <= FRAME_DROP_THRESHOLD) {
             const auto keptInterval =
-                    swapIntervalForPacedPeriod(oldPacedPeriod, change.newRefreshPeriod);
+                    swapIntervalForPacedPeriod(oldPacedPeriod, inputs.refreshPeriod);
             if (keptInterval.has_value()) {
                 // Keep a cadence that meets its deadlines rather than stepping
                 // slower. A faster cadence keeps FRAME_MARGIN, as the ladder's
@@ -252,16 +239,16 @@ public:
                 // added FRAME_MARGIN, and adding it again would step one interval
                 // past the served rate, so size from the frame work alone.
                 autoSwapInterval = calculateSwapInterval(pipelineFrameTime - FRAME_MARGIN,
-                                                         change.newRefreshPeriod);
+                                                         inputs.refreshPeriod);
             }
         }
 
         const auto floorTolerance =
-                std::max(DURATION_ROUNDING_MARGIN, swapIntervalRoundingMargin(change.swapDuration));
+                std::max(DURATION_ROUNDING_MARGIN, swapIntervalRoundingMargin(inputs.swapDuration));
         const bool swapIntervalValid =
-                change.newRefreshPeriod * autoSwapInterval + floorTolerance >= change.swapDuration;
-        const AutoSwapBounds bounds = autoSwapBounds(change.newRefreshPeriod, change.swapDuration,
-                                                     change.autoSwapIntervalThreshold);
+                inputs.refreshPeriod * autoSwapInterval + floorTolerance >= inputs.swapDuration;
+        const AutoSwapBounds bounds = autoSwapBounds(inputs.refreshPeriod, inputs.swapDuration,
+                                                     inputs.autoSwapIntervalThreshold);
         autoSwapInterval = bounds.clamp(swapIntervalValid ? autoSwapInterval : bounds.floor);
 
         RefreshRateVote vote;
@@ -270,22 +257,20 @@ public:
             mDurations.resetForNewDeadline();
             // Report the re-clamp so the caller notifies swapIntervalChanged
             // listeners.
-            configChanged = autoSwapInterval != currentSwapInterval;
-            vote = voteClampedRefreshPeriod(autoSwapInterval, bounds, targetDuration,
-                                            change.swapDuration, change.autoSwapIntervalThreshold,
-                                            votableRefreshPeriods);
+            configChanged = autoSwapInterval != inputs.state.swapInterval;
+            vote = voteClampedRefreshPeriod(autoSwapInterval, bounds, targetDuration, inputs);
         } else {
-            const auto newPacedPeriod = change.newRefreshPeriod * autoSwapInterval;
+            const auto newPacedPeriod = inputs.refreshPeriod * autoSwapInterval;
             const bool budgetLoosened =
                     newPacedPeriod > oldPacedPeriod + DURATION_ROUNDING_MARGIN ||
-                    currentPipelineMode == PipelineMode::Off;
+                    inputs.state.pipelineMode == PipelineMode::Off;
             if (budgetLoosened) {
                 mDurations.clearMissesFittingBudget(newPacedPeriod, PipelineMode::On);
             }
             const bool floorOrRecoveryVote = change.swapDurationChanged || !swapIntervalValid ||
                     autoSwapInterval > bounds.ceiling;
             if (floorOrRecoveryVote || !mDisplayRateController.hasVoted()) {
-                std::chrono::nanoseconds voteTarget = change.swapDuration;
+                std::chrono::nanoseconds voteTarget = inputs.swapDuration;
                 // On a window re-bind without a floor or recovery trigger, re-vote
                 // the active pacing target rather than kicking a downshifted panel
                 // back to the app floor.
@@ -293,10 +278,7 @@ public:
                     voteTarget = newPacedPeriod > 0ns ? std::min(pipelineFrameTime, newPacedPeriod)
                                                       : pipelineFrameTime;
                 }
-                vote = voteClampedRefreshPeriod(autoSwapInterval, bounds, voteTarget,
-                                                change.swapDuration,
-                                                change.autoSwapIntervalThreshold,
-                                                votableRefreshPeriods);
+                vote = voteClampedRefreshPeriod(autoSwapInterval, bounds, voteTarget, inputs);
             }
         }
 
@@ -334,25 +316,25 @@ private:
 
     RefreshRateVote voteClampedRefreshPeriod(int32_t swapInterval, const AutoSwapBounds& bounds,
                                              std::chrono::nanoseconds targetPeriod,
-                                             std::chrono::nanoseconds minSwapDuration,
-                                             std::chrono::nanoseconds autoSwapIntervalThreshold,
-                                             const VotableRefreshPeriods& votableRefreshPeriods) {
+                                             const PacingInputs& inputs) {
         using namespace std::chrono_literals;
         if (swapInterval > bounds.ceiling) {
-            const auto recoveryPeriod =
-                    minSwapDuration > 0ns ? minSwapDuration : autoSwapIntervalThreshold;
-            return recoveryPeriod > 0ns
-                    ? voteRefreshPeriod(recoveryPeriod, minSwapDuration, votableRefreshPeriods)
-                    : RefreshRateVote{};
+            const auto recoveryPeriod = inputs.swapDuration > 0ns
+                    ? inputs.swapDuration
+                    : inputs.autoSwapIntervalThreshold;
+            return recoveryPeriod > 0ns ? voteRefreshPeriod(recoveryPeriod, inputs.swapDuration,
+                                                            inputs.votableRefreshPeriods)
+                                        : RefreshRateVote{};
         }
         if (targetPeriod <= 0ns) {
-            return votableRefreshPeriods.usesSetFrameRate
+            return inputs.votableRefreshPeriods.usesSetFrameRate
                     ? RefreshRateVote{}
-                    : voteRefreshPeriod(0ns, minSwapDuration, votableRefreshPeriods);
+                    : voteRefreshPeriod(0ns, inputs.swapDuration, inputs.votableRefreshPeriods);
         }
-        const auto maxPreferredPeriod = std::max(minSwapDuration, autoSwapIntervalThreshold);
-        return voteRefreshPeriod(std::min(targetPeriod, maxPreferredPeriod), minSwapDuration,
-                                 votableRefreshPeriods);
+        const auto maxPreferredPeriod =
+                std::max(inputs.swapDuration, inputs.autoSwapIntervalThreshold);
+        return voteRefreshPeriod(std::min(targetPeriod, maxPreferredPeriod), inputs.swapDuration,
+                                 inputs.votableRefreshPeriods);
     }
 
     FrameDurations mDurations;

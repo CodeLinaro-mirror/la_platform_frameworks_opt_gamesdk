@@ -34,6 +34,7 @@ namespace {
 using namespace std::chrono_literals;
 using swappy::ClassicPacingImplementation;
 using swappy::FrameSample;
+using swappy::PacingInputs;
 using swappy::PacingResult;
 using swappy::PacingState;
 using swappy::PipelineMode;
@@ -261,13 +262,22 @@ private:
         }
     }
 
+    PacingInputs pacingInputs() const {
+        return PacingInputs{
+                .now = mNow,
+                .refreshPeriod = mRefreshPeriod,
+                .swapDuration = mSwapDuration,
+                .autoSwapIntervalThreshold = kAutoSwapIntervalThreshold,
+                .autoSwapIntervalEnabled = true,
+                .pipelineModeAutoMode = true,
+                .state = mPacingState,
+                .votableRefreshPeriods = votablePeriods(),
+        };
+    }
+
     void updateSwapInterval() {
         const int32_t previousInterval = mPacingState.swapInterval;
-        const PacingResult result =
-                mPacing.updateSwapInterval(mPacingState.swapInterval, mPacingState.pipelineMode,
-                                           mRefreshPeriod, mSwapDuration,
-                                           kAutoSwapIntervalThreshold,
-                                           /*pipelineModeAutoMode=*/true, votablePeriods());
+        const PacingResult result = mPacing.updateSwapInterval(pacingInputs());
         mPacingState = result.state;
         if (result.configChanged && mPacingState.swapInterval != previousInterval) {
             ++mIntervalTransitions;
@@ -306,10 +316,7 @@ private:
         const bool panelPeriodChanged = newPeriod != mRefreshPeriod;
         const TimingChange change{
                 .oldRefreshPeriod = mRefreshPeriod,
-                .newRefreshPeriod = newPeriod,
-                .swapDuration = mConfig.swapDuration,
                 .swapDurationChanged = swapDurationChanged,
-                .autoSwapIntervalEnabled = true,
         };
         mRefreshPeriod = newPeriod;
         mSwapDuration = mConfig.swapDuration;
@@ -317,9 +324,7 @@ private:
             ++mPanelTransitions;
         }
 
-        const PacingResult timingResult = mPacing.onDisplayTimingsChanged(mPacingState.swapInterval,
-                                                                          mPacingState.pipelineMode,
-                                                                          change, votablePeriods());
+        const PacingResult timingResult = mPacing.onDisplayTimingsChanged(pacingInputs(), change);
         mPacingState = timingResult.state;
         applyVote(timingResult.vote);
         if (mPacingState.swapInterval != previousInterval) {

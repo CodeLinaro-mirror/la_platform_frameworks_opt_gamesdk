@@ -252,9 +252,11 @@ PacingResult SwappyCommon::resetPacingLocked() {
     mWindowChanged = false;
     mMeasuredSwapDuration = 0ns;
     mFramePacingResetRequested = false;
-    const nanoseconds effectiveMinSwapDuration = mFramePacingEnabled ? mSwapDuration : 0ns;
-    return mPacingImpl->onFramePacingReset(mCommonSettings.refreshPeriod, effectiveMinSwapDuration,
-                                           votableRefreshPeriods());
+    PacingInputs resetInputs = pacingInputs();
+    if (!mFramePacingEnabled) {
+        resetInputs.swapDuration = 0ns;
+    }
+    return mPacingImpl->onFramePacingReset(resetInputs);
 }
 
 std::optional<PacingResult> SwappyCommon::applyPendingTimingSettingsLocked() {
@@ -276,12 +278,8 @@ std::optional<PacingResult> SwappyCommon::applyPendingTimingSettingsLocked() {
 
     const TimingChange change{
             .oldRefreshPeriod = mCommonSettings.refreshPeriod,
-            .newRefreshPeriod = mNextTimingSettings.refreshPeriod,
-            .swapDuration = mNextTimingSettings.swapDuration,
-            .autoSwapIntervalThreshold = mNextAutoSwapIntervalThreshold,
             .swapDurationChanged = swapDurationChanged,
             .autoSwapIntervalThresholdChanged = autoSwapThresholdChanged,
-            .autoSwapIntervalEnabled = mAutoSwapIntervalEnabled,
     };
     mWindowChanged = false;
     mCommonSettings.refreshPeriod = mNextTimingSettings.refreshPeriod;
@@ -291,9 +289,7 @@ std::optional<PacingResult> SwappyCommon::applyPendingTimingSettingsLocked() {
     TRACE_INT("mSwapDuration", mSwapDuration.count());
     TRACE_INT("mCommonSettings.refreshPeriod", mCommonSettings.refreshPeriod.count());
 
-    return mPacingImpl->onDisplayTimingsChanged(mPacingState.swapInterval,
-                                                mPacingState.pipelineMode, change,
-                                                votableRefreshPeriods());
+    return mPacingImpl->onDisplayTimingsChanged(pacingInputs(), change);
 }
 
 void SwappyCommon::onPreSwap(const SwapHandlers& h) {
@@ -453,11 +449,7 @@ bool SwappyCommon::updatePacing() {
         result = std::move(*timingResult);
         traceAllCounters = true;
     } else if (mAutoSwapIntervalEnabled) {
-        result = mPacingImpl->updateSwapInterval(mPacingState.swapInterval,
-                                                 mPacingState.pipelineMode,
-                                                 mCommonSettings.refreshPeriod, mSwapDuration,
-                                                 mAutoSwapIntervalThreshold, mPipelineModeAutoMode,
-                                                 votableRefreshPeriods());
+        result = mPacingImpl->updateSwapInterval(pacingInputs());
     }
 
     if (!result.has_value()) {
@@ -639,6 +631,19 @@ VotableRefreshPeriods SwappyCommon::votableRefreshPeriods() const {
     return VotableRefreshPeriods{
             .periods = mSupportedRefreshPeriods.get(),
             .usesSetFrameRate = mPlatform->supportsSetFrameRate() && mWindow != nullptr,
+    };
+}
+
+PacingInputs SwappyCommon::pacingInputs() const {
+    return PacingInputs{
+            .now = mClock.now(),
+            .refreshPeriod = mCommonSettings.refreshPeriod,
+            .swapDuration = mSwapDuration,
+            .autoSwapIntervalThreshold = mAutoSwapIntervalThreshold,
+            .autoSwapIntervalEnabled = mAutoSwapIntervalEnabled,
+            .pipelineModeAutoMode = mPipelineModeAutoMode,
+            .state = mPacingState,
+            .votableRefreshPeriods = votableRefreshPeriods(),
     };
 }
 

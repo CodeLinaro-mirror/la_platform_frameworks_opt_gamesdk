@@ -159,6 +159,8 @@ private:
     void setPreferredDisplayModeId(int index) REQUIRES(mMutex);
     // The returned periods pointer stays valid while mMutex is held.
     [[nodiscard]] VotableRefreshPeriods votableRefreshPeriods() const REQUIRES(mMutex);
+    // The returned inputs' periods pointer stays valid while mMutex is held.
+    [[nodiscard]] PacingInputs pacingInputs() const REQUIRES(mMutex);
     void applyRefreshRateVote(const RefreshRateVote& vote) REQUIRES(mMutex);
     [[nodiscard]] bool isAutoSwapWithinThresholdLocked() const REQUIRES(mMutex);
     void refreshSupportedRefreshPeriods() EXCLUDES(mMutex);
