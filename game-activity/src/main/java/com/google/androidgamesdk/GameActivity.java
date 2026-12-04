@@ -396,18 +396,27 @@ public class GameActivity extends AppCompatActivity implements SurfaceHolder.Cal
         }
 
         if (nativeHandle != 0) {
-            // terminate native code if it is still active in another Activity of the same process
-            terminateNativeCode(nativeHandle);
+            // Terminate native code if it is still active in another Activity of the same process.
+            final long staleHandle = nativeHandle;
+            final GameActivity previousOwner = nativeHandleOwner;
+            nativeHandle = 0;
+            nativeHandleOwner = null;
+            if (previousOwner != null && previousOwner.mCurSurfaceHolder != null) {
+                previousOwner.mCurSurfaceHolder = null;
+                onSurfaceDestroyedNative(staleHandle);
+            }
+            terminateNativeCode(staleHandle);
         }
-        nativeHandle = initializeNativeCode(getAbsolutePath(getFilesDir()),
+        long newHandle = initializeNativeCode(getAbsolutePath(getFilesDir()),
                 getAbsolutePath(getObbDir()), getAbsolutePath(extDir), getAssets(),
                 nativeSavedState, getResources().getConfiguration());
-        nativeHandleOwner = this;
 
-        if (nativeHandle == 0) {
+        if (newHandle == 0) {
             throw new UnsatisfiedLinkError(
                     "Unable to initialize native code \"" + path + "\": " + getDlError());
         }
+        nativeHandle = newHandle;
+        nativeHandleOwner = this;
 
         if (mSurfaceView != null) {
             // Set up the input connection
@@ -464,14 +473,16 @@ public class GameActivity extends AppCompatActivity implements SurfaceHolder.Cal
         if (isNativeDestroyed()) {
             return;
         }
+        final long handle = nativeHandle;
+        final SurfaceHolder surfaceHolder = mCurSurfaceHolder;
         nativeHandleOwner = null;
-        if (mCurSurfaceHolder != null) {
-            onSurfaceDestroyedNative(nativeHandle);
-            mCurSurfaceHolder = null;
+        nativeHandle = 0;
+        mCurSurfaceHolder = null;
+        if (surfaceHolder != null) {
+            onSurfaceDestroyedNative(handle);
         }
 
-        terminateNativeCode(nativeHandle);
-        nativeHandle = 0;
+        terminateNativeCode(handle);
     }
 
     @Override

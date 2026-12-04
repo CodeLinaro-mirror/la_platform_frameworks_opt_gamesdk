@@ -16,39 +16,79 @@
 
 package com.google.androidgamesdk;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.res.AssetManager;
+import android.content.res.Configuration;
 import android.graphics.PixelFormat;
+import android.os.Bundle;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import androidx.appcompat.R;
 import androidx.core.graphics.Insets;
 import androidx.core.view.WindowInsetsCompat;
+import com.google.androidgamesdk.gametextinput.InputConnection;
 import com.google.androidgamesdk.gametextinput.State;
+import dalvik.system.PathClassLoader;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.Shadows;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 31)
 public class GameActivityUnitTest {
+    private final List<ActivityController<FakeNativeGameActivity>> fakeControllers =
+            new ArrayList<>();
     private GameActivity activity;
 
     @Before
     public void setUp() {
         activity = Robolectric.buildActivity(GameActivity.class).get();
+    }
+
+    @After
+    public void tearDown() {
+        for (ActivityController<FakeNativeGameActivity> controller : fakeControllers) {
+            controller.get().onTerminateHook = null;
+        }
+        for (int i = fakeControllers.size() - 1; i >= 0; i--) {
+            ActivityController<FakeNativeGameActivity> controller = fakeControllers.get(i);
+            if (!controller.get().isDestroyed()) {
+                controller.destroy();
+            }
+        }
+        fakeControllers.clear();
+        FakeNativeGameActivity.resetSharedLog();
     }
 
     @Test
@@ -228,5 +268,220 @@ public class GameActivityUnitTest {
         GameActivity.InputEnabledSurfaceView surfaceView = activity.createSurfaceView();
         assertNotNull(surfaceView);
         assertNotNull(surfaceView.getEditorInfo());
+    }
+
+    private ActivityController<FakeNativeGameActivity> buildFakeActivity() {
+        Context appContext = RuntimeEnvironment.getApplication();
+        ComponentName component = new ComponentName(appContext, FakeNativeGameActivity.class);
+        ActivityInfo activityInfo = new ActivityInfo();
+        activityInfo.packageName = component.getPackageName();
+        activityInfo.name = component.getClassName();
+        Shadows.shadowOf(appContext.getPackageManager()).addOrUpdateActivity(activityInfo);
+        Intent intent = new Intent().setComponent(component);
+        ActivityController<FakeNativeGameActivity> controller =
+                Robolectric.buildActivity(FakeNativeGameActivity.class, intent);
+        fakeControllers.add(controller);
+        return controller;
+    }
+
+    @Test
+    public void onDestroy_clearsHandleBeforeTeardownPreventingReentrantNativeCalls() {
+        FakeNativeGameActivity.resetSharedLog();
+        ActivityController<FakeNativeGameActivity> controller =
+                buildFakeActivity().create().start().resume();
+        FakeNativeGameActivity instance = controller.get();
+        long handle = instance.getGameActivityNativeHandle();
+        assertTrue("Expected positive fake handle", handle > 0L);
+
+        SurfaceHolder holder = mock(SurfaceHolder.class);
+        when(holder.getSurface()).thenReturn(mock(Surface.class));
+        instance.surfaceCreated(holder);
+
+        AtomicReference<ActivityController<FakeNativeGameActivity>> reentrantControllerRef =
+                new AtomicReference<>();
+        instance.onTerminateHook = () -> {
+            // Reentrant callbacks arriving during teardown must see the Activity as destroyed.
+            assertEquals(0L, instance.getGameActivityNativeHandle());
+            MotionEvent motion = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 1f, 2f, 0);
+            assertFalse(instance.processMotionEvent(motion));
+            motion.recycle();
+            instance.onWindowFocusChanged(false);
+            instance.surfaceDestroyed(holder);
+
+            // A reentrant Activity creation during terminateNativeCode must observe nativeHandle
+            // already cleared to 0 and must not invoke terminateNativeCode(handle) a second time.
+            reentrantControllerRef.set(buildFakeActivity().create());
+        };
+
+        controller.pause().stop().destroy();
+        assertEquals(0L, instance.getGameActivityNativeHandle());
+
+        ActivityController<FakeNativeGameActivity> reentrantController =
+                reentrantControllerRef.get();
+        assertNotNull(
+                "Expected reentrant Activity to be created during teardown", reentrantController);
+        long reentrantHandle = reentrantController.get().getGameActivityNativeHandle();
+        assertTrue("Expected reentrant Activity to allocate a fresh live handle",
+                reentrantHandle > handle);
+        assertEquals(Arrays.asList("init:" + handle, "start:" + handle, "resume:" + handle,
+                             "surfaceCreated:" + handle, "pause:" + handle, "stop:" + handle,
+                             "surfaceDestroyed:" + handle, "terminate:" + handle,
+                             "init:" + reentrantHandle),
+                FakeNativeGameActivity.SHARED_LOG);
+    }
+
+    @Test
+    public void overlappingActivityCreate_destroysStaleSurfaceAndIgnoresLateOldActivityCallbacks() {
+        FakeNativeGameActivity.resetSharedLog();
+        ActivityController<FakeNativeGameActivity> firstController =
+                buildFakeActivity().create().start().resume();
+        FakeNativeGameActivity first = firstController.get();
+        long firstHandle = first.getGameActivityNativeHandle();
+
+        SurfaceHolder firstHolder = mock(SurfaceHolder.class);
+        when(firstHolder.getSurface()).thenReturn(mock(Surface.class));
+        first.surfaceCreated(firstHolder);
+        firstController.pause();
+
+        // Launch second instance before first finishes onStop/onDestroy.
+        ActivityController<FakeNativeGameActivity> secondController =
+                buildFakeActivity().create().start().resume();
+        FakeNativeGameActivity second = secondController.get();
+        long secondHandle = second.getGameActivityNativeHandle();
+        assertTrue(secondHandle > firstHandle);
+        assertEquals(0L, first.getGameActivityNativeHandle());
+
+        // Late callbacks on the superseded first Activity must be ignored.
+        first.surfaceDestroyed(firstHolder);
+        firstController.stop().destroy();
+
+        assertEquals(secondHandle, second.getGameActivityNativeHandle());
+        assertEquals(Arrays.asList("init:" + firstHandle, "start:" + firstHandle,
+                             "resume:" + firstHandle, "surfaceCreated:" + firstHandle,
+                             "pause:" + firstHandle, "surfaceDestroyed:" + firstHandle,
+                             "terminate:" + firstHandle, "init:" + secondHandle,
+                             "start:" + secondHandle, "resume:" + secondHandle),
+                FakeNativeGameActivity.SHARED_LOG);
+
+        secondController.pause().stop().destroy();
+    }
+
+    @Test
+    public void onSaveInstanceState_persistsAndRestoresNativeStatePayload() {
+        FakeNativeGameActivity.resetSharedLog();
+        ActivityController<FakeNativeGameActivity> controller =
+                buildFakeActivity().create().start().resume();
+        FakeNativeGameActivity first = controller.get();
+        first.savedStateToReturn = new byte[] {10, 20, 30, 40};
+
+        Bundle outState = new Bundle();
+        controller.pause().saveInstanceState(outState).stop().destroy();
+
+        ActivityController<FakeNativeGameActivity> recreated = buildFakeActivity().create(outState);
+        assertArrayEquals(new byte[] {10, 20, 30, 40}, recreated.get().lastRestoredSavedState);
+        recreated.destroy();
+    }
+
+    public static class FakeNativeGameActivity extends GameActivity {
+        private static final AtomicLong NEXT_HANDLE = new AtomicLong(100L);
+        static final List<String> SHARED_LOG = new ArrayList<>();
+
+        Runnable onTerminateHook;
+        byte[] savedStateToReturn;
+        byte[] lastRestoredSavedState;
+
+        static void resetSharedLog() {
+            SHARED_LOG.clear();
+        }
+
+        @Override
+        protected void onCreate(Bundle savedInstanceState) {
+            setTheme(R.style.Theme_AppCompat);
+            super.onCreate(savedInstanceState);
+        }
+
+        @Override
+        public ClassLoader getClassLoader() {
+            return new PathClassLoader("", super.getClassLoader());
+        }
+
+        @Override
+        protected long initializeNativeCode(String internalDataPath, String obbPath,
+                String externalDataPath, AssetManager assetMgr, byte[] savedState,
+                Configuration config) {
+            lastRestoredSavedState = savedState;
+            long handle = NEXT_HANDLE.incrementAndGet();
+            SHARED_LOG.add("init:" + handle);
+            return handle;
+        }
+
+        @Override
+        protected String getDlError() {
+            return "mock error";
+        }
+
+        @Override
+        protected void terminateNativeCode(long handle) {
+            SHARED_LOG.add("terminate:" + handle);
+            if (onTerminateHook != null) {
+                onTerminateHook.run();
+            }
+        }
+
+        @Override
+        protected void onStartNative(long handle) {
+            SHARED_LOG.add("start:" + handle);
+        }
+
+        @Override
+        protected void onResumeNative(long handle) {
+            SHARED_LOG.add("resume:" + handle);
+        }
+
+        @Override
+        protected byte[] onSaveInstanceStateNative(long handle) {
+            SHARED_LOG.add("saveState:" + handle);
+            return savedStateToReturn;
+        }
+
+        @Override
+        protected void onPauseNative(long handle) {
+            SHARED_LOG.add("pause:" + handle);
+        }
+
+        @Override
+        protected void onStopNative(long handle) {
+            SHARED_LOG.add("stop:" + handle);
+        }
+
+        @Override
+        protected void onWindowFocusChangedNative(long handle, boolean focused) {
+            SHARED_LOG.add("focus:" + handle + ":" + focused);
+        }
+
+        @Override
+        protected void onSurfaceCreatedNative(long handle, Surface surface) {
+            SHARED_LOG.add("surfaceCreated:" + handle);
+        }
+
+        @Override
+        protected void onSurfaceDestroyedNative(long handle) {
+            SHARED_LOG.add("surfaceDestroyed:" + handle);
+        }
+
+        @Override
+        protected boolean onTouchEventNative(long handle, MotionEvent motionEvent, int pointerCount,
+                int historySize, int deviceId, int source, int action, long eventTime,
+                long downTime, int flags, int metaState, int actionButton, int buttonState,
+                int classification, int edgeFlags, float precisionX, float precisionY) {
+            SHARED_LOG.add("touch:" + handle);
+            return true;
+        }
+
+        @Override
+        protected void setInputConnectionNative(long handle, InputConnection c) {}
+
+        @Override
+        protected void onContentRectChangedNative(long handle, int x, int y, int w, int h) {}
     }
 }
