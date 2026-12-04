@@ -133,9 +133,12 @@ private:
     std::chrono::nanoseconds wakeClient(Clock::time_point wakeDeadline,
                                         std::optional<std::chrono::nanoseconds> sfToVsyncDelay);
 
-    // The swap interval ladder itself is in SwapIntervalLadder.h; this is the
-    // glue that holds the lock, feeds it state and applies its decision.
-    bool updateSwapInterval();
+    // Runs the single end-of-frame pacing transition (reset, timing/window
+    // change, or auto-swap evaluation) under mMutex and applies its result.
+    // Returns true if swapIntervalChanged listeners should be notified.
+    bool updatePacing();
+    PacingResult resetPacingLocked() REQUIRES(mMutex);
+    std::optional<PacingResult> applyPendingTimingSettingsLocked() REQUIRES(mMutex);
 #if AGDK_TRACE != 0
     // Copies the settings that Swappy.Settings reports. Locks mMutex.
     TraceSettingsSnapshot buildTraceSettingsSnapshot() EXCLUDES(mMutex);
@@ -159,8 +162,6 @@ private:
     void applyRefreshRateVote(const RefreshRateVote& vote) REQUIRES(mMutex);
     [[nodiscard]] bool isAutoSwapWithinThresholdLocked() const REQUIRES(mMutex);
     void refreshSupportedRefreshPeriods() EXCLUDES(mMutex);
-    bool updateDisplayTimings();
-    bool applyNextTimingSettings() REQUIRES(mMutex);
 
     // Waits for the next frame, considering both Choreographer and the prior
     // frame's completion
