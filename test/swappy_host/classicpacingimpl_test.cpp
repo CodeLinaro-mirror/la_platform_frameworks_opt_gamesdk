@@ -94,7 +94,7 @@ TEST(ClassicPacingImplTest, OverBudgetAdvancesIntervalAndClearsDurations) {
     ASSERT_TRUE(result.vote.frameRateHz.has_value());
     EXPECT_NEAR(*result.vote.frameRateHz, 1e9f / 23'000'000.f, 0.05f);
 
-    // Samples were cleared, so an immediate follow-up decision is empty.
+    // The miss window was reset, so an immediate follow-up decision is empty.
     pacing.onWindowChanged();
     const PacingResult followUp =
             pacing.updateSwapInterval(result.autoSwapInterval, result.pipelineMode, k60Hz, 0ns,
@@ -557,9 +557,9 @@ TEST(ClassicPacingImplTest, DisplayTimingChangePreservesActiveDownshiftWhenSampl
     ASSERT_TRUE(downshift.configChanged);
     ASSERT_EQ(downshift.autoSwapInterval, 3);
 
-    // Immediately after updateSwapInterval() steps 1 -> 3 (39ms pipelined hint)
-    // and clears samples, SurfaceFlinger switches 60Hz -> 120Hz: adopt interval
-    // 5 (41.67ms on 120Hz) without voting back to 60Hz.
+    // Immediately after updateSwapInterval() steps 1 -> 3 (39ms pipelined frame
+    // cost) and restarts the miss window, SurfaceFlinger switches 60Hz -> 120Hz:
+    // adopt interval 5 (41.67ms on 120Hz) without voting back to 60Hz.
     const TimingChange downshifted60To120{
             .oldRefreshPeriod = k60Hz,
             .newRefreshPeriod = k120Hz,
@@ -572,8 +572,8 @@ TEST(ClassicPacingImplTest, DisplayTimingChangePreservesActiveDownshiftWhenSampl
     EXPECT_FALSE(preservedResult.vote.emitted());
 
     // Rebinding an ANativeWindow rearms the per-window vote without dropping the
-    // remembered frame-time hint (matching live FrameDurations across window swaps)
-    // and re-votes the active downshifted target rather than snapping back to 60 Hz.
+    // frame cost (matching live FrameDurations across window swaps) and re-votes
+    // the active downshifted target rather than snapping back to 60 Hz.
     pacing.onWindowChanged();
     const TimingChange windowAttach{
             .oldRefreshPeriod = k60Hz,
@@ -600,14 +600,14 @@ TEST(ClassicPacingImplTest, DisplayTimingChangePreservesActiveDownshiftWhenSampl
     EXPECT_EQ(bootResult.autoSwapInterval, 1);
 }
 
-TEST(ClassicPacingImplTest, FramePacingResetAndSwapDurationChangeForgetClearedFrameTime) {
+TEST(ClassicPacingImplTest, FramePacingResetAndSwapDurationChangeForgetFrameCost) {
     const TimingChange switchTo120Hz{
             .oldRefreshPeriod = k60Hz,
             .newRefreshPeriod = k120Hz,
             .swapDuration = k60Hz,
     };
 
-    // A 1 -> 3 downshift remembers a 39ms pipelined frame time, which a later
+    // A 1 -> 3 downshift keeps a 39ms pipelined frame cost, which a later
     // 60 -> 120Hz switch would turn into interval 5 (41.67ms).
     ClassicPacingImplementation resetPacing;
     feed(resetPacing, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
@@ -625,7 +625,7 @@ TEST(ClassicPacingImplTest, FramePacingResetAndSwapDurationChangeForgetClearedFr
                                                 switchTo120Hz, kSetFrameRateVotable);
     EXPECT_EQ(afterReset.autoSwapInterval, 2);
 
-    // So does an app swap-duration change, which clears samples without
+    // So does an app swap-duration change, which clears the frame cost without
     // returning early.
     ClassicPacingImplementation floorPacing;
     feed(floorPacing, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
@@ -643,8 +643,8 @@ TEST(ClassicPacingImplTest, FramePacingResetAndSwapDurationChangeForgetClearedFr
     EXPECT_EQ(afterFloorChange.autoSwapInterval, 2);
 }
 
-TEST(ClassicPacingImplTest, AutoSwapDisabledTimingChangeForgetsClearedFrameTime) {
-    // A 1 -> 3 downshift remembers a 39ms pipelined frame time. A timing update
+TEST(ClassicPacingImplTest, AutoSwapDisabledTimingChangeForgetsFrameCost) {
+    // A 1 -> 3 downshift keeps a 39ms pipelined frame cost. A timing update
     // while auto swap interval is disabled forgets it, so once auto mode is back
     // a 60 -> 120Hz switch during the refill adopts the 60Hz floor (interval 2),
     // not interval 5 (41.67ms).
@@ -692,9 +692,9 @@ TEST(ClassicPacingImplTest, AutoSwapThresholdChangePreservesFrameTimeAcrossImmed
                                            kSetFrameRateVotable);
     ASSERT_EQ(loosened.autoSwapInterval, 3);
 
-    // Samples were cleared by the threshold change: a follow-up update with
-    // headroom above interval 3 makes no step, while the remembered 39 ms
-    // frame time preserves interval 5 across the immediate 60 -> 120 Hz switch.
+    // The threshold change restarts the miss window while keeping the 39 ms
+    // rolling cost: a follow-up update with headroom above interval 3 makes no
+    // step during cooldown, and the immediate 60 -> 120 Hz switch sizes 5.
     const PacingResult duringCooldown =
             pacing.updateSwapInterval(loosened.autoSwapInterval, loosened.pipelineMode, k60Hz,
                                       k60Hz, 100ms, true, kSetFrameRateVotable);
@@ -936,11 +936,11 @@ TEST(ClassicPacingImplTest, TimingReapplyKeepsIntervalForFramesWithinFrameMargin
     EXPECT_FALSE(thresholdResult.configChanged);
 }
 
-TEST(ClassicPacingImplTest, TimingChangeAfterLadderDownshiftKeepsFrameMarginOfRememberedHint) {
+TEST(ClassicPacingImplTest, TimingChangeDuringLadderCooldownKeepsFrameMargin) {
     // 16.5 ms frames (17.5 ms pipelined hint) miss 15% of 60 FPS deadlines, so
-    // the ladder steps 60 Hz from interval 1 to 2 and clears the samples. Its
-    // vote moves the panel to 120 Hz before new samples arrive. Sizing from the
-    // remembered hint keeps the 1 ms margin the ladder stepped on: interval 3
+    // the ladder steps 60 Hz from interval 1 to 2 and restarts the miss window.
+    // Its vote moves the panel to 120 Hz before the window refills. Sizing from
+    // the frame cost keeps the 1 ms margin the ladder stepped on: interval 3
     // (25 ms), not interval 2 (16.67 ms), which just missed.
     ClassicPacingImplementation pacing;
     const TimePoint now = feed(pacing, TimePoint{}, kFramesToFillWindow - 20, k60Hz, 16'500us);
@@ -1001,7 +1001,7 @@ TEST(ClassicPacingImplTest, WindowRebindWhileDownshiftedRevotesActiveTargetInste
     ASSERT_TRUE(steadyRebind.vote.frameRateHz.has_value());
     EXPECT_NEAR(*steadyRebind.vote.frameRateHz, 60.0f, 0.05f);
 
-    // Remembered cleared hint during the 2 s refill after a downshift on discrete
+    // Frame cost kept through the 2 s cooldown after a downshift on discrete
     // {60, 120} Hz: rebinding keeps the 120 Hz harmonic vote (5 * 8.33 ms = 41.67 ms)
     // instead of voting back to 60 Hz.
     const RefreshPeriodMap discretePeriods = makePhysical60And120HzPeriods();
@@ -1081,17 +1081,31 @@ TEST(ClassicPacingImplTest, WindowRebindWithFloorUndercutStillVotesAppFloor) {
     EXPECT_NEAR(*rebind.vote.frameRateHz, 60.0f, 0.05f);
 }
 
-TEST(ClassicPacingImplTest, AutoSwapIntervalChangeForgetsSamplesAndRememberedHint) {
-    // Toggling auto swap interval clears live samples and forgets any remembered
-    // cleared frame-time hint, so a subsequent timing change adopts the app floor.
+TEST(ClassicPacingImplTest, AutoSwapIntervalChangeForgetsSamplesAndCost) {
+    // Toggling auto swap interval clears live samples and preserved frame cost,
+    // so a subsequent timing change adopts the app floor.
     ClassicPacingImplementation pacing;
-    feed(pacing, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
+    const TimePoint afterDownshift =
+            feed(pacing, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
     const PacingResult downshift = pacing.updateSwapInterval(1, PipelineMode::On, k60Hz, k60Hz,
                                                              50ms, true, kSetFrameRateVotable);
     ASSERT_TRUE(downshift.configChanged);
     ASSERT_EQ(downshift.autoSwapInterval, 3);
 
-    feed(pacing, TimePoint{}, kFramesToFillWindow, k60Hz, 22ms);
+    // Toggling during the post-step cooldown discards the preserved cost.
+    pacing.onAutoSwapIntervalChanged();
+    const PacingResult afterCooldownToggle =
+            pacing.onDisplayTimingsChanged(downshift.autoSwapInterval, PipelineMode::On,
+                                           TimingChange{
+                                                   .oldRefreshPeriod = k60Hz,
+                                                   .newRefreshPeriod = k120Hz,
+                                                   .swapDuration = k60Hz,
+                                           },
+                                           kSetFrameRateVotable);
+    EXPECT_EQ(afterCooldownToggle.autoSwapInterval, 2);
+
+    // Toggling with a full live window clears samples and cost alike.
+    feed(pacing, afterDownshift, kFramesToFillWindow, k60Hz, 22ms);
     pacing.onAutoSwapIntervalChanged();
     EXPECT_FALSE(pacing.updateSwapInterval(3, PipelineMode::On, k60Hz, k60Hz, 50ms, true,
                                            kSetFrameRateVotable)
@@ -1132,4 +1146,65 @@ TEST(ClassicPacingImplTest, OnFrameCompletedAttachesPipelinedGpuDurationAndMissT
     EXPECT_EQ(result.autoSwapInterval, 2);
     ASSERT_TRUE(result.vote.frameRateHz.has_value());
     EXPECT_NEAR(*result.vote.frameRateHz, 1e9f / 23'000'000.f, 0.05f);
+}
+
+TEST(ClassicPacingImplTest, RollingCostUpdatesDuringLadderCooldownWithoutPrematureStep) {
+    // After a downshift, the 2 s cooldown suppresses ladder decisions while the
+    // rolling cost estimator keeps incorporating new frames.
+    ClassicPacingImplementation pacing;
+    TimePoint now = feed(pacing, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
+    const PacingResult downshift = pacing.updateSwapInterval(1, PipelineMode::On, k60Hz, k60Hz,
+                                                             50ms, true, kSetFrameRateVotable);
+    ASSERT_TRUE(downshift.configChanged);
+    ASSERT_EQ(downshift.autoSwapInterval, 3);
+
+    // Feed 1.5 s of lighter 10 ms frames during the 2 s cooldown.
+    feed(pacing, now, 30, 50ms, 10ms);
+    const PacingResult duringCooldown = pacing.updateSwapInterval(3, PipelineMode::On, k60Hz, k60Hz,
+                                                                  50ms, true, kSetFrameRateVotable);
+    EXPECT_FALSE(duringCooldown.configChanged);
+    EXPECT_EQ(duringCooldown.autoSwapInterval, 3);
+    EXPECT_FALSE(duringCooldown.vote.emitted());
+
+    // The rolling cost window retains 33 frames of 38 ms and 30 frames of 10 ms
+    // (mean CPU = 24,666,666 ns, pipelined = 25,666,666 ns -> interval 4 on
+    // 120 Hz), instead of a frozen pre-step scalar (39 ms -> interval 5).
+    const PacingResult timingSwitch =
+            pacing.onDisplayTimingsChanged(3, PipelineMode::On,
+                                           TimingChange{
+                                                   .oldRefreshPeriod = k60Hz,
+                                                   .newRefreshPeriod = k120Hz,
+                                                   .swapDuration = k60Hz,
+                                           },
+                                           kSetFrameRateVotable);
+    EXPECT_EQ(timingSwitch.autoSwapInterval, 4);
+}
+
+TEST(ClassicPacingImplTest, LongPauseDuringCooldownDropsPreservedCostForTimingSwitch) {
+    ClassicPacingImplementation pacing;
+    const TimePoint now =
+            feed(pacing, TimePoint{}, kFramesToFillWindow, k60Hz, 38ms, 0ns, /*miss=*/true);
+    const PacingResult downshift = pacing.updateSwapInterval(1, PipelineMode::On, k60Hz, k60Hz,
+                                                             50ms, true, kSetFrameRateVotable);
+    ASSERT_TRUE(downshift.configChanged);
+    ASSERT_EQ(downshift.autoSwapInterval, 3);
+
+    // Resuming after a > 2 s pause discards the pre-pause cost, so a subsequent
+    // display switch adopts the 60 Hz app floor (interval 2 on 120 Hz).
+    pacing.onFrameCompleted(FrameSample{
+            .timestamp = now + 10s,
+            .cpuTime = 4ms,
+            .gpuTime = 4ms,
+            .pipelineMode = PipelineMode::Off,
+            .frameMissed = false,
+    });
+    const PacingResult afterPause =
+            pacing.onDisplayTimingsChanged(3, PipelineMode::On,
+                                           TimingChange{
+                                                   .oldRefreshPeriod = k60Hz,
+                                                   .newRefreshPeriod = k120Hz,
+                                                   .swapDuration = k60Hz,
+                                           },
+                                           kSetFrameRateVotable);
+    EXPECT_EQ(afterPause.autoSwapInterval, 2);
 }
