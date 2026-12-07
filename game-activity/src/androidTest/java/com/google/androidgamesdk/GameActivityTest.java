@@ -35,6 +35,7 @@ import androidx.test.platform.app.InstrumentationRegistry;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -46,6 +47,11 @@ public class GameActivityTest {
     @Rule
     public ActivityScenarioRule<TestGameActivity> rule =
             new ActivityScenarioRule<>(TestGameActivity.class);
+
+    @After
+    public void tearDown() {
+        TestGameActivity.resetNativeTestState();
+    }
 
     @Test
     public void onPause_whenNativeThreadIsBusy_logsWarning()

@@ -20,25 +20,53 @@
 #include <assert.h>
 #include <errno.h>
 #include <jni.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "../GameActivity_internal.h"
+
 #define NATIVE_APP_GLUE_MOTION_EVENTS_DEFAULT_BUF_SIZE 16
 #define NATIVE_APP_GLUE_KEY_EVENTS_DEFAULT_BUF_SIZE 4
+
 #define NATIVE_APP_GLUE_CMD_WAIT_TIMEOUT_SECONDS 2
+
+/*
+ * Maximum UI-thread wait in onDestroy (android_app_free) for the native game
+ * thread to handle APP_CMD_DESTROY and exit android_main.
+ *
+ * 2,000 ms breaks two-thread deadlocks when native teardown synchronously
+ * awaits a UI-thread callback while keeping worst-case cumulative blocking
+ * across an immediate RESUMED -> DESTROYED transition at <= 4,000 ms (below
+ * the 5,000 ms ANR threshold), and allowing slow (> 3,000 ms) APP_CMD_PAUSE
+ * callbacks during Activity recreation to log diagnostics before teardown
+ * completes.
+ */
+#define NATIVE_APP_GLUE_DESTROY_WAIT_TIMEOUT_MS 2000ULL
+
+/*
+ * Callback duration thresholds for diagnostic slow-callback logging in
+ * process_cmd.
+ */
+#define NATIVE_APP_GLUE_SLOW_CALLBACK_WARN_MS 1000.0
+#define NATIVE_APP_GLUE_SLOW_CALLBACK_ERROR_MS 3000.0
+
+#define NATIVE_APP_GLUE_NS_PER_MS 1000000ULL
+#define NATIVE_APP_GLUE_NS_PER_SEC 1000000000ULL
 
 #define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "threaded_app", __VA_ARGS__))
 #define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "threaded_app", __VA_ARGS__))
 #define LOGW(...) ((void)__android_log_print(ANDROID_LOG_WARN, "threaded_app", __VA_ARGS__))
-#define LOGW_ONCE(...)                                         \
-    do {                                                       \
-        static bool alogw_once##__FILE__##__LINE__##__ = true; \
-        if (alogw_once##__FILE__##__LINE__##__) {              \
-            alogw_once##__FILE__##__LINE__##__ = false;        \
-            LOGW(__VA_ARGS__);                                 \
-        }                                                      \
+#define LOGW_ONCE(...)                 \
+    do {                               \
+        static bool alogw_once = true; \
+        if (alogw_once) {              \
+            alogw_once = false;        \
+            LOGW(__VA_ARGS__);         \
+        }                              \
     } while (0)
 
 /* For debug builds, always enable the debug traces in this library */
@@ -47,6 +75,53 @@
 #else
 #define LOGV(...) ((void)0)
 #endif
+
+/*
+ * Private extension of `struct android_app`. Embedding `struct android_app`
+ * as the initial member preserves exact sizeof and field offsets for binary
+ * compatibility with all callers of `android_native_app_glue.h`.
+ */
+struct android_app_impl {
+    struct android_app app;
+
+    /* Clock backing app.cond (CLOCK_MONOTONIC when supported by pthread). */
+    clockid_t condClockId;
+
+    /* Ownership refcount (protected by app.mutex): 1 for UI thread + 1 for
+     * the detached native game thread. */
+    int refCount;
+};
+
+#if defined(__cplusplus)
+static_assert(offsetof(struct android_app_impl, app) == 0,
+              "android_app must be the first member of android_app_impl");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(offsetof(struct android_app_impl, app) == 0,
+               "android_app must be the first member of android_app_impl");
+#else
+typedef char android_app_impl_offset_check[(offsetof(struct android_app_impl, app) == 0) ? 1 : -1];
+#endif
+
+static inline struct android_app_impl* to_impl(struct android_app* app) {
+    return (struct android_app_impl*)app;
+}
+
+static uint64_t get_clock_now_ns(clockid_t clock_id) {
+    struct timespec ts;
+    clock_gettime(clock_id, &ts);
+    return (uint64_t)ts.tv_sec * NATIVE_APP_GLUE_NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t get_now_ns(void) {
+    return get_clock_now_ns(CLOCK_MONOTONIC);
+}
+
+static struct timespec ns_to_timespec(uint64_t ns) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ns / NATIVE_APP_GLUE_NS_PER_SEC);
+    ts.tv_nsec = (long)(ns % NATIVE_APP_GLUE_NS_PER_SEC);
+    return ts;
+}
 
 static void free_saved_state(struct android_app* android_app) {
     pthread_mutex_lock(&android_app->mutex);
@@ -133,7 +208,9 @@ void android_app_pre_exec_cmd(struct android_app* android_app, int8_t cmd) {
 
         case APP_CMD_DESTROY:
             LOGV("APP_CMD_DESTROY");
+            pthread_mutex_lock(&android_app->mutex);
             android_app->destroyRequested = 1;
+            pthread_mutex_unlock(&android_app->mutex);
             break;
 
         case APP_CMD_LOW_MEMORY:
@@ -169,18 +246,61 @@ void android_app_post_exec_cmd(struct android_app* android_app, int8_t cmd) {
     }
 }
 
-void app_dummy() {}
+void app_dummy(void) {}
+
+static void android_app_release_ref(struct android_app_impl* impl) {
+    pthread_mutex_lock(&impl->app.mutex);
+    int remaining = --impl->refCount;
+    pthread_mutex_unlock(&impl->app.mutex);
+    if (remaining > 0) {
+        return;
+    }
+
+    if (impl->app.savedState != NULL) {
+        free(impl->app.savedState);
+        impl->app.savedState = NULL;
+        impl->app.savedStateSize = 0;
+    }
+
+    for (int i = 0; i < NATIVE_APP_GLUE_MAX_INPUT_BUFFERS; ++i) {
+        struct android_input_buffer* buf = &impl->app.inputBuffers[i];
+        if (buf->motionEvents != NULL) {
+            android_app_clear_motion_events(buf);
+            free(buf->motionEvents);
+            buf->motionEvents = NULL;
+        }
+        if (buf->keyEvents != NULL) {
+            free(buf->keyEvents);
+            buf->keyEvents = NULL;
+        }
+    }
+
+    if (impl->app.msgread >= 0) {
+        close(impl->app.msgread);
+        impl->app.msgread = -1;
+    }
+    if (impl->app.msgwrite >= 0) {
+        close(impl->app.msgwrite);
+        impl->app.msgwrite = -1;
+    }
+    pthread_cond_destroy(&impl->app.cond);
+    pthread_mutex_destroy(&impl->app.mutex);
+    free(impl);
+}
 
 static void android_app_destroy(struct android_app* android_app) {
     LOGV("android_app_destroy!");
     free_saved_state(android_app);
     pthread_mutex_lock(&android_app->mutex);
 
-    AConfiguration_delete(android_app->config);
+    if (android_app->config != NULL) {
+        AConfiguration_delete(android_app->config);
+        android_app->config = NULL;
+    }
+    android_app->looper = NULL;
     android_app->destroyed = 1;
     pthread_cond_broadcast(&android_app->cond);
     pthread_mutex_unlock(&android_app->mutex);
-    // Can't touch android_app object after this.
 }
 
 static const char* android_app_get_cmd_name(int8_t cmd) {
@@ -232,13 +352,8 @@ static const char* android_app_get_cmd_name(int8_t cmd) {
     }
 }
 
-static uint64_t get_now_ns() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
-}
-
 static void process_cmd(struct android_app* app, struct android_poll_source* source) {
+    (void)source;
     int8_t cmd = android_app_read_cmd(app);
     android_app_pre_exec_cmd(app, cmd);
     if (app->onAppCmd != NULL) {
@@ -246,12 +361,12 @@ static void process_cmd(struct android_app* app, struct android_poll_source* sou
 
         app->onAppCmd(app, cmd);
 
-        double duration_ms = (get_now_ns() - start) / 1000000.0;
+        double duration_ms = (get_now_ns() - start) / (double)NATIVE_APP_GLUE_NS_PER_MS;
 
-        if (duration_ms > 3000) {
+        if (duration_ms > NATIVE_APP_GLUE_SLOW_CALLBACK_ERROR_MS) {
             LOGE("Application callback for event %s took %.1f ms", android_app_get_cmd_name(cmd),
                  duration_ms);
-        } else if (duration_ms > 1000) {
+        } else if (duration_ms > NATIVE_APP_GLUE_SLOW_CALLBACK_WARN_MS) {
             LOGW("Application callback for event %s took %.1f ms", android_app_get_cmd_name(cmd),
                  duration_ms);
         }
@@ -262,7 +377,8 @@ static void process_cmd(struct android_app* app, struct android_poll_source* sou
 // This is run on a separate thread (i.e: not the main thread).
 static void* android_app_entry(void* param) {
     struct android_app* android_app = (struct android_app*)param;
-    int input_buf_idx = 0;
+    struct android_app_impl* impl = to_impl(android_app);
+    GameActivity* activity = android_app->activity;
 
     LOGV("android_app_entry called");
     android_app->config = AConfiguration_new();
@@ -274,19 +390,6 @@ static void* android_app_entry(void* param) {
 
     print_cur_config(android_app);
 
-    /* initialize event buffers */
-    for (input_buf_idx = 0; input_buf_idx < NATIVE_APP_GLUE_MAX_INPUT_BUFFERS; input_buf_idx++) {
-        struct android_input_buffer* buf = &android_app->inputBuffers[input_buf_idx];
-
-        buf->motionEventsBufferSize = NATIVE_APP_GLUE_MOTION_EVENTS_DEFAULT_BUF_SIZE;
-        buf->motionEvents = (GameActivityMotionEvent*)malloc(sizeof(GameActivityMotionEvent) *
-                                                             buf->motionEventsBufferSize);
-
-        buf->keyEventsBufferSize = NATIVE_APP_GLUE_KEY_EVENTS_DEFAULT_BUF_SIZE;
-        buf->keyEvents = (GameActivityKeyEvent*)malloc(sizeof(GameActivityKeyEvent) *
-                                                       buf->keyEventsBufferSize);
-    }
-
     android_app->cmdPollSource.id = LOOPER_ID_MAIN;
     android_app->cmdPollSource.app = android_app;
     android_app->cmdPollSource.process = process_cmd;
@@ -294,16 +397,18 @@ static void* android_app_entry(void* param) {
     ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     ALooper_addFd(looper, android_app->msgread, LOOPER_ID_MAIN, ALOOPER_EVENT_INPUT, NULL,
                   &android_app->cmdPollSource);
-    android_app->looper = looper;
 
     pthread_mutex_lock(&android_app->mutex);
+    android_app->looper = looper;
     android_app->running = 1;
     pthread_cond_broadcast(&android_app->cond);
     pthread_mutex_unlock(&android_app->mutex);
 
     android_main(android_app);
 
+    GameActivity_releaseInternal(activity);
     android_app_destroy(android_app);
+    android_app_release_ref(impl);
     return NULL;
 }
 
@@ -341,23 +446,60 @@ static bool default_motion_filter(const GameActivityMotionEvent* event) {
 
 static struct android_app* android_app_create(GameActivity* activity, void* savedState,
                                               size_t savedStateSize) {
-    //  struct android_app* android_app = calloc(1, sizeof(struct android_app));
-    struct android_app* android_app = (struct android_app*)malloc(sizeof(struct android_app));
-    memset(android_app, 0, sizeof(struct android_app));
+    struct android_app_impl* impl =
+            (struct android_app_impl*)calloc(1, sizeof(struct android_app_impl));
+    if (impl == NULL) {
+        LOGE("Out of memory allocating android_app");
+        return NULL;
+    }
+
+    struct android_app* android_app = &impl->app;
     android_app->activity = activity;
+    android_app->msgread = -1;
+    android_app->msgwrite = -1;
+    impl->refCount = 2; // 1 for UI thread + 1 for spawned native game thread.
 
     pthread_mutex_init(&android_app->mutex, NULL);
-    pthread_cond_init(&android_app->cond, NULL);
 
-    if (savedState != NULL) {
+    pthread_condattr_t cond_attr;
+    pthread_condattr_init(&cond_attr);
+    if (pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC) == 0) {
+        impl->condClockId = CLOCK_MONOTONIC;
+    } else {
+        impl->condClockId = CLOCK_REALTIME;
+    }
+    pthread_cond_init(&android_app->cond, &cond_attr);
+    pthread_condattr_destroy(&cond_attr);
+
+    if (savedState != NULL && savedStateSize > 0) {
         android_app->savedState = malloc(savedStateSize);
-        android_app->savedStateSize = savedStateSize;
-        memcpy(android_app->savedState, savedState, savedStateSize);
+        if (android_app->savedState != NULL) {
+            android_app->savedStateSize = savedStateSize;
+            memcpy(android_app->savedState, savedState, savedStateSize);
+        }
+    }
+
+    for (int i = 0; i < NATIVE_APP_GLUE_MAX_INPUT_BUFFERS; ++i) {
+        struct android_input_buffer* buf = &android_app->inputBuffers[i];
+        buf->motionEventsBufferSize = NATIVE_APP_GLUE_MOTION_EVENTS_DEFAULT_BUF_SIZE;
+        buf->motionEvents = (GameActivityMotionEvent*)calloc(buf->motionEventsBufferSize,
+                                                             sizeof(GameActivityMotionEvent));
+        buf->keyEventsBufferSize = NATIVE_APP_GLUE_KEY_EVENTS_DEFAULT_BUF_SIZE;
+        buf->keyEvents = (GameActivityKeyEvent*)calloc(buf->keyEventsBufferSize,
+                                                       sizeof(GameActivityKeyEvent));
+        if (buf->motionEvents == NULL || buf->keyEvents == NULL) {
+            LOGE("Out of memory allocating input buffers");
+            impl->refCount = 1;
+            android_app_release_ref(impl);
+            return NULL;
+        }
     }
 
     int msgpipe[2];
-    if (pipe(msgpipe)) {
+    if (pipe(msgpipe) != 0) {
         LOGE("could not create pipe: %s", strerror(errno));
+        impl->refCount = 1;
+        android_app_release_ref(impl);
         return NULL;
     }
     android_app->msgread = msgpipe[0];
@@ -366,18 +508,21 @@ static struct android_app* android_app_create(GameActivity* activity, void* save
     android_app->keyEventFilter = default_key_filter;
     android_app->motionEventFilter = default_motion_filter;
 
+    GameActivity_retainInternal(activity);
+
     LOGV("Launching android_app_entry in a thread");
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&android_app->thread, &attr, android_app_entry, android_app);
-
-    // Wait for thread to start.
-    pthread_mutex_lock(&android_app->mutex);
-    while (!android_app->running) {
-        pthread_cond_wait(&android_app->cond, &android_app->mutex);
+    int create_err = pthread_create(&android_app->thread, &attr, android_app_entry, android_app);
+    pthread_attr_destroy(&attr);
+    if (create_err != 0) {
+        LOGE("could not create native app thread: %s", strerror(create_err));
+        GameActivity_releaseInternal(activity);
+        impl->refCount = 1;
+        android_app_release_ref(impl);
+        return NULL;
     }
-    pthread_mutex_unlock(&android_app->mutex);
 
     return android_app;
 }
@@ -411,9 +556,10 @@ static void android_app_set_window(struct android_app* android_app, ANativeWindo
 static void android_app_set_activity_state(struct android_app* android_app, int8_t cmd) {
     pthread_mutex_lock(&android_app->mutex);
     if (android_app_write_cmd(android_app, cmd)) {
-        struct timespec timeout;
-        clock_gettime(CLOCK_REALTIME, &timeout);
-        timeout.tv_sec += NATIVE_APP_GLUE_CMD_WAIT_TIMEOUT_SECONDS;
+        // app.cond measures deadlines on condClockId, so the deadline must come from that clock.
+        const struct timespec timeout = ns_to_timespec(
+                get_clock_now_ns(to_impl(android_app)->condClockId) +
+                NATIVE_APP_GLUE_CMD_WAIT_TIMEOUT_SECONDS * NATIVE_APP_GLUE_NS_PER_SEC);
 
         int wait_result = 0;
         while (android_app->activityState != cmd) {
@@ -428,28 +574,34 @@ static void android_app_set_activity_state(struct android_app* android_app, int8
 }
 
 static void android_app_free(struct android_app* android_app) {
-    int input_buf_idx = 0;
+    if (android_app == NULL) {
+        return;
+    }
+    struct android_app_impl* impl = to_impl(android_app);
 
     pthread_mutex_lock(&android_app->mutex);
-    android_app_write_cmd(android_app, APP_CMD_DESTROY);
+    uint64_t deadlineNs = get_clock_now_ns(impl->condClockId) +
+            NATIVE_APP_GLUE_DESTROY_WAIT_TIMEOUT_MS * NATIVE_APP_GLUE_NS_PER_MS;
+    struct timespec ts = ns_to_timespec(deadlineNs);
+    if (!android_app_write_cmd(android_app, APP_CMD_DESTROY)) {
+        android_app->destroyRequested = 1;
+        if (!android_app->destroyed && android_app->looper != NULL) {
+            ALooper_wake(android_app->looper);
+        }
+    }
     while (!android_app->destroyed) {
-        pthread_cond_wait(&android_app->cond, &android_app->mutex);
+        if (pthread_cond_timedwait(&android_app->cond, &android_app->mutex, &ts) == ETIMEDOUT) {
+            if (!android_app->destroyed) {
+                LOGW("Timed out after %llu ms waiting for APP_CMD_DESTROY; "
+                     "deferring android_app teardown until native thread exits",
+                     (unsigned long long)NATIVE_APP_GLUE_DESTROY_WAIT_TIMEOUT_MS);
+            }
+            break;
+        }
     }
     pthread_mutex_unlock(&android_app->mutex);
 
-    for (input_buf_idx = 0; input_buf_idx < NATIVE_APP_GLUE_MAX_INPUT_BUFFERS; input_buf_idx++) {
-        struct android_input_buffer* buf = &android_app->inputBuffers[input_buf_idx];
-
-        android_app_clear_motion_events(buf);
-        free(buf->motionEvents);
-        free(buf->keyEvents);
-    }
-
-    close(android_app->msgread);
-    close(android_app->msgwrite);
-    pthread_cond_destroy(&android_app->cond);
-    pthread_mutex_destroy(&android_app->mutex);
-    free(android_app);
+    android_app_release_ref(impl);
 }
 
 static inline struct android_app* ToApp(GameActivity* activity) {
@@ -476,7 +628,6 @@ static void onSaveInstanceState(GameActivity* activity, SaveInstanceStateRecallb
     LOGV("SaveInstanceState: %p", activity);
 
     struct android_app* android_app = ToApp(activity);
-    void* savedState = NULL;
     pthread_mutex_lock(&android_app->mutex);
     android_app->stateSaved = 0;
     android_app_write_cmd(android_app, APP_CMD_SAVE_STATE);
@@ -534,17 +685,22 @@ static void onNativeWindowCreated(GameActivity* activity, ANativeWindow* window)
 }
 
 static void onNativeWindowDestroyed(GameActivity* activity, ANativeWindow* window) {
+    (void)window;
     LOGV("NativeWindowDestroyed: %p -- %p", activity, window);
     android_app_set_window(ToApp(activity), NULL);
 }
 
 static void onNativeWindowRedrawNeeded(GameActivity* activity, ANativeWindow* window) {
+    (void)window;
     LOGV("NativeWindowRedrawNeeded: %p -- %p", activity, window);
     android_app_write_cmd(ToApp(activity), APP_CMD_WINDOW_REDRAW_NEEDED);
 }
 
 static void onNativeWindowResized(GameActivity* activity, ANativeWindow* window, int32_t width,
                                   int32_t height) {
+    (void)window;
+    (void)width;
+    (void)height;
     LOGV("NativeWindowResized: %p -- %p ( %d x %d )", activity, window, width, height);
     android_app_write_cmd(ToApp(activity), APP_CMD_WINDOW_RESIZED);
 }
@@ -667,6 +823,7 @@ void android_app_clear_key_events(struct android_input_buffer* inputBuffer) {
 }
 
 static void onTextInputEvent(GameActivity* activity, const GameTextInputState* state) {
+    (void)state;
     struct android_app* android_app = ToApp(activity);
     pthread_mutex_lock(&android_app->mutex);
 
