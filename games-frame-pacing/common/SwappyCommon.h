@@ -64,7 +64,7 @@ public:
 
     int32_t getAutoSwapInterval() const {
         std::lock_guard<std::mutex> lock(mMutex);
-        return mAutoSwapInterval;
+        return mPacingState.swapInterval;
     }
 
     void onChoreographer(int64_t frameTimeNanos);
@@ -133,9 +133,12 @@ private:
     std::chrono::nanoseconds wakeClient(Clock::time_point wakeDeadline,
                                         std::optional<std::chrono::nanoseconds> sfToVsyncDelay);
 
-    // The swap interval ladder itself is in SwapIntervalLadder.h; this is the
-    // glue that holds the lock, feeds it state and applies its decision.
-    bool updateSwapInterval();
+    // Runs the single end-of-frame pacing transition (reset, timing/window
+    // change, or auto-swap evaluation) under mMutex and applies its result.
+    // Returns true if swapIntervalChanged listeners should be notified.
+    bool updatePacing();
+    PacingResult resetPacingLocked() REQUIRES(mMutex);
+    std::optional<PacingResult> applyPendingTimingSettingsLocked() REQUIRES(mMutex);
 #if AGDK_TRACE != 0
     // Copies the settings that Swappy.Settings reports. Locks mMutex.
     TraceSettingsSnapshot buildTraceSettingsSnapshot() EXCLUDES(mMutex);
@@ -156,11 +159,11 @@ private:
     void setPreferredDisplayModeId(int index) REQUIRES(mMutex);
     // The returned periods pointer stays valid while mMutex is held.
     [[nodiscard]] VotableRefreshPeriods votableRefreshPeriods() const REQUIRES(mMutex);
+    // The returned inputs' periods pointer stays valid while mMutex is held.
+    [[nodiscard]] PacingInputs pacingInputs() const REQUIRES(mMutex);
     void applyRefreshRateVote(const RefreshRateVote& vote) REQUIRES(mMutex);
     [[nodiscard]] bool isAutoSwapWithinThresholdLocked() const REQUIRES(mMutex);
     void refreshSupportedRefreshPeriods() EXCLUDES(mMutex);
-    bool updateDisplayTimings();
-    bool applyNextTimingSettings() REQUIRES(mMutex);
 
     // Waits for the next frame, considering both Choreographer and the prior
     // frame's completion
@@ -191,7 +194,7 @@ private:
     bool mPipelineModeAutoMode GUARDED_BY(mMutex) = true;
 
     std::chrono::nanoseconds mSwapDuration GUARDED_BY(mMutex) = 0ns;
-    int32_t mAutoSwapInterval GUARDED_BY(mMutex);
+    PacingState mPacingState GUARDED_BY(mMutex){};
     std::chrono::nanoseconds mAutoSwapIntervalThreshold GUARDED_BY(mMutex) =
             DEFAULT_AUTO_SWAP_INTERVAL_THRESHOLD;
 
@@ -223,7 +226,6 @@ private:
     int32_t mTargetFrame = 0;
     Clock::time_point mPresentationTime;
     bool mPresentationTimeNeeded;
-    PipelineMode mPipelineMode GUARDED_BY(mMutex) = PipelineMode::On;
     std::optional<PipelineMode> mActiveSwapPipelineMode GUARDED_BY(mMutex);
 
     bool mValid;

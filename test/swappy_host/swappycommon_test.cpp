@@ -2180,4 +2180,68 @@ TEST_F(SwappyCommonHostTest, LongPauseRightAfterDownshiftForgetsPrePauseCostOnTi
     EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k120HzPeriod);
 }
 
+TEST_F(SwappyCommonHostTest, PassiveRefreshChangeTakesPrecedenceOverStalePeriodLadderOnSameFrame) {
+    // When a passive display refresh-rate change arrives on the same frame the
+    // 2 s miss window completes, updatePacing() must apply the timing change
+    // first instead of running the ladder against the stale refresh period and
+    // emitting a stale-period vote before adapting to the new panel rate.
+    constexpr auto k40HzPeriod = 25'000'000ns;
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    ANativeWindow window{219};
+    harness.swappy().setANativeWindow(&window);
+
+    // Commit the initial 60 FPS floor and initial 60 Hz vote, clearing samples.
+    harness.runFrame(4ms, 4ms);
+    const size_t votesAfterInit =
+            snapshotPlatformState(*harness.platformState()).frameRateVotes.size();
+    ASSERT_EQ(votesAfterInit, 1u);
+
+    // Fill the sample window with 20 ms frames (miss 60 Hz, fit 40 Hz with margin)
+    // until the very next frame is guaranteed to push the span past 2 s.
+    harness.runFrame(20ms, 2ms);
+    const auto firstFrameEnd = harness.clock().now();
+    ASSERT_EQ(harness.swappy().getAutoSwapInterval(), 1);
+    while ((harness.clock().now() - firstFrameEnd) + 20ms <= 2s) {
+        harness.runFrame(20ms, 2ms);
+        ASSERT_EQ(harness.swappy().getAutoSwapInterval(), 1);
+    }
+    ASSERT_EQ(snapshotPlatformState(*harness.platformState()).frameRateVotes.size(),
+              votesAfterInit);
+
+    // Switch passively to 40 Hz right before the frame that crosses 2 s.
+    harness.triggerPassiveDisplayRateChange(k40HzPeriod);
+    harness.runFrame(20ms, 2ms);
+    ASSERT_GT(harness.clock().now() - firstFrameEnd, 2s);
+
+    EXPECT_EQ(harness.swappy().getRefreshPeriod(), k40HzPeriod);
+    EXPECT_EQ(harness.swappy().getAutoSwapInterval(), 1);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k40HzPeriod);
+    EXPECT_EQ(snapshotPlatformState(*harness.platformState()).frameRateVotes.size(),
+              votesAfterInit);
+
+    // Misses fitting the looser 40 Hz budget were cleared, so following frames
+    // hold 40 Hz instead of downshifting to 20 Hz.
+    harness.runFrames(2, 20ms, 2ms);
+    EXPECT_EQ(harness.swappy().getAutoSwapInterval(), 1);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), k40HzPeriod);
+}
+
+TEST_F(SwappyCommonHostTest, NoOpStagedSettingsUpdateDoesNotDeferAutoSwapEvaluation) {
+    // A staged settings update whose effective values match the current state
+    // must clear the pending flag and fall through to auto-swap evaluation on
+    // the same frame rather than starving the ladder.
+    SimulatedSwappyHarness harness(makeSettings(k60HzPeriod, 36), Clock::time_point{1s});
+    Settings::getInstance()->setSwapDuration(SWAPPY_SWAP_60FPS);
+    harness.runFrame(4ms, 4ms);
+
+    for (int i = 0; i < 120 && harness.swappy().getAutoSwapInterval() == 1; ++i) {
+        harness.swappy().setMaxAutoSwapDuration(33ms);
+        harness.swappy().setMaxAutoSwapDuration(50ms);
+        harness.runFrame(20ms, 2ms);
+    }
+    EXPECT_EQ(harness.swappy().getAutoSwapInterval(), 2);
+    EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k60HzPeriod);
+}
+
 } // namespace

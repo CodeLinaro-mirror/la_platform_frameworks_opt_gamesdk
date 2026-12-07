@@ -49,19 +49,51 @@ struct RefreshRateVote {
     }
 };
 
+// Strategy-controlled pacing configuration applied by SwappyCommon to pace
+// subsequent frames. Kept separate from one-shot side effects in PacingResult
+// so callers can store and replace it as a unit.
+struct PacingState {
+    int32_t swapInterval = 1;
+    PipelineMode pipelineMode = PipelineMode::On;
+
+    bool operator==(const PacingState& other) const noexcept {
+        return swapInterval == other.swapInterval && pipelineMode == other.pipelineMode;
+    }
+    bool operator!=(const PacingState& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
+// Snapshot of pacing state passed into PacingImplementation decisions. On a
+// display timing change, refreshPeriod, swapDuration, and
+// autoSwapIntervalThreshold hold the new values.
+struct PacingInputs {
+    std::chrono::steady_clock::time_point now{};
+    std::chrono::nanoseconds refreshPeriod{0};
+    // App swap-duration floor, or 0 when unset (or when frame pacing is
+    // disabled during a reset).
+    std::chrono::nanoseconds swapDuration{0};
+    // Longest paced period auto mode may pick, or 0 to leave frames unpaced.
+    std::chrono::nanoseconds autoSwapIntervalThreshold{DEFAULT_AUTO_SWAP_INTERVAL_THRESHOLD};
+    bool autoSwapIntervalEnabled = true;
+    bool pipelineModeAutoMode = true;
+    // The pacing configuration currently in effect.
+    PacingState state;
+    // Platform refresh-rate voting path; periods must stay valid for the call.
+    VotableRefreshPeriods votableRefreshPeriods;
+};
+
+// What changed in a display timing update, in addition to the new values in
+// PacingInputs. A timing update with no flags set follows a refresh period
+// change or a new window.
 struct TimingChange {
     std::chrono::nanoseconds oldRefreshPeriod{0};
-    std::chrono::nanoseconds newRefreshPeriod{0};
-    std::chrono::nanoseconds swapDuration{0};
-    std::chrono::nanoseconds autoSwapIntervalThreshold{DEFAULT_AUTO_SWAP_INTERVAL_THRESHOLD};
     bool swapDurationChanged = false;
     bool autoSwapIntervalThresholdChanged = false;
-    bool autoSwapIntervalEnabled = true;
 };
 
 struct PacingResult {
-    int32_t autoSwapInterval = 1;
-    PipelineMode pipelineMode = PipelineMode::On;
+    PacingState state;
     bool configChanged = false;
     RefreshRateVote vote;
 };
@@ -89,28 +121,22 @@ public:
             const VotableRefreshPeriods& votableRefreshPeriods = {}) = 0;
 
     // Resets pacing state and evaluates the reset refresh-rate vote. Votes
-    // minSwapDuration when positive, or the fastest period in
-    // votableRefreshPeriods (falling back to refreshPeriod).
-    // votableRefreshPeriods.periods must stay valid for the duration of the
-    // call.
-    virtual PacingResult onFramePacingReset(
-            std::chrono::nanoseconds refreshPeriod, std::chrono::nanoseconds minSwapDuration,
-            const VotableRefreshPeriods& votableRefreshPeriods = {}) = 0;
+    // inputs.swapDuration when positive, or the fastest period in
+    // inputs.votableRefreshPeriods (falling back to inputs.refreshPeriod).
+    // inputs.votableRefreshPeriods.periods must stay valid for the duration of
+    // the call.
+    virtual PacingResult onFramePacingReset(const PacingInputs& inputs) = 0;
 
     // Sets configChanged when an auto-swap threshold change re-clamps the swap
     // interval, so the caller notifies swapIntervalChanged listeners.
-    // votableRefreshPeriods.periods must stay valid for the duration of the call.
-    virtual PacingResult onDisplayTimingsChanged(
-            int32_t currentSwapInterval, PipelineMode currentPipelineMode,
-            const TimingChange& change,
-            const VotableRefreshPeriods& votableRefreshPeriods = {}) = 0;
+    // inputs.votableRefreshPeriods.periods must stay valid for the duration of
+    // the call.
+    virtual PacingResult onDisplayTimingsChanged(const PacingInputs& inputs,
+                                                 const TimingChange& change) = 0;
 
-    // votableRefreshPeriods.periods must stay valid for the duration of the call.
-    virtual PacingResult updateSwapInterval(
-            int32_t currentSwapInterval, PipelineMode currentPipelineMode,
-            std::chrono::nanoseconds refreshPeriod, std::chrono::nanoseconds swapDuration,
-            std::chrono::nanoseconds autoSwapIntervalThreshold, bool pipelineModeAutoMode,
-            const VotableRefreshPeriods& votableRefreshPeriods = {}) = 0;
+    // inputs.votableRefreshPeriods.periods must stay valid for the duration of
+    // the call.
+    virtual PacingResult updateSwapInterval(const PacingInputs& inputs) = 0;
 };
 
 } // namespace swappy
