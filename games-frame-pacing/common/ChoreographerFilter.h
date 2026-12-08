@@ -89,6 +89,7 @@ private:
 
     const Worker mDoWork;
     const Clock& mClock;
+    Settings::ListenerId mSettingsListenerId = 0;
 };
 
 } // namespace swappy

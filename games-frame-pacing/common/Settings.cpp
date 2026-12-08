@@ -16,29 +16,82 @@
 
 #include "Settings.h"
 
+#include <algorithm>
+#include <utility>
+
 namespace swappy {
 
-std::unique_ptr<Settings> Settings::instance;
-
 Settings* Settings::getInstance() {
-    if (!instance) {
-        instance = std::make_unique<Settings>(ConstructorTag{});
-    }
-    return instance.get();
+    static auto* const instance = new Settings();
+    return instance;
 }
 
 void Settings::reset() {
-    instance.reset();
+    getInstance()->resetInstance();
 }
 
-void Settings::addListener(Listener listener) {
-    std::lock_guard<std::mutex> lock(mMutex);
-    mListeners.emplace_back(std::move(listener));
+void Settings::resetInstance() {
+    std::vector<std::shared_ptr<ListenerEntry>> removed;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        removed.swap(mListeners);
+        mActiveSessions = 0;
+        resetValuesLocked();
+    }
+    for (const auto& entry : removed) {
+        deactivateListener(entry);
+    }
 }
 
-void Settings::removeAllListeners() {
+Settings::ListenerId Settings::addListener(Listener listener) {
     std::lock_guard<std::mutex> lock(mMutex);
-    mListeners.clear();
+    const ListenerId listenerId = ++mNextListenerId;
+    mListeners.push_back(std::make_shared<ListenerEntry>(listenerId, std::move(listener)));
+    return listenerId;
+}
+
+void Settings::deactivateListener(const std::shared_ptr<ListenerEntry>& entry) {
+    ListenerEntry& listenerEntry = *entry;
+    std::lock_guard<std::mutex> dispatchLock(listenerEntry.dispatchMutex);
+    listenerEntry.listener = nullptr;
+}
+
+void Settings::removeListener(ListenerId listenerId) {
+    if (listenerId == 0) {
+        return;
+    }
+    std::shared_ptr<ListenerEntry> removed;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        const auto it = std::find_if(mListeners.begin(), mListeners.end(),
+                                     [listenerId](const std::shared_ptr<ListenerEntry>& entry) {
+                                         return entry->id == listenerId;
+                                     });
+        if (it == mListeners.end()) {
+            return;
+        }
+        removed = std::move(*it);
+        mListeners.erase(it);
+    }
+    deactivateListener(removed);
+}
+
+void Settings::onSessionStarted() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    ++mActiveSessions;
+}
+
+void Settings::onSessionEnded() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (mActiveSessions > 0 && --mActiveSessions == 0) {
+        resetValuesLocked();
+    }
+}
+
+void Settings::resetValuesLocked() {
+    mDisplayTimings = {};
+    mSwapDuration = kDefaultSwapDuration;
+    mUseAffinity = true;
 }
 
 void Settings::setDisplayTimings(const DisplayTimings& displayTimings) {
@@ -83,16 +136,23 @@ bool Settings::getUseAffinity() const {
 }
 
 void Settings::notifyListeners() {
-    // Grab a local copy of the listeners
-    std::vector<Listener> listeners;
+    // Grab a local snapshot of the listener entries
+    std::vector<std::shared_ptr<ListenerEntry>> listeners;
     {
         std::lock_guard<std::mutex> lock(mMutex);
+        if (mListeners.empty()) {
+            return;
+        }
         listeners = mListeners;
     }
 
-    // Call the listeners without the lock held
-    for (const auto& listener : listeners) {
-        listener();
+    // Call the listeners without mMutex held
+    for (const auto& entry : listeners) {
+        ListenerEntry& listenerEntry = *entry;
+        std::lock_guard<std::mutex> dispatchLock(listenerEntry.dispatchMutex);
+        if (listenerEntry.listener) {
+            listenerEntry.listener();
+        }
     }
 }
 

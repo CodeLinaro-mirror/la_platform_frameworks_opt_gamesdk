@@ -45,6 +45,7 @@ SwappyCommon::SwappyCommon(std::unique_ptr<SwappyPlatform> platform, const Clock
         mPresentationTime(mClock.now()),
         mValid(false),
         mCPUTracer(mClock) {
+    Settings::getInstance()->onSessionStarted();
     if (!mPlatform || !mPlatform->isValid()) {
         mPlatform.reset();
         return;
@@ -77,7 +78,7 @@ SwappyCommon::SwappyCommon(std::unique_ptr<SwappyPlatform> platform, const Clock
         return;
     }
 
-    Settings::getInstance()->addListener([this]() { onSettingsChanged(); });
+    mSettingsListenerId = Settings::getInstance()->addListener([this]() { onSettingsChanged(); });
     Settings::getInstance()->setDisplayTimings({mCommonSettings.refreshPeriod,
                                                 mCommonSettings.appVsyncOffset,
                                                 mCommonSettings.sfVsyncOffset});
@@ -91,16 +92,16 @@ SwappyCommon::SwappyCommon(std::unique_ptr<SwappyPlatform> platform, const Clock
 }
 
 SwappyCommon::~SwappyCommon() {
-    // Remove the settings' listeners before destroying Choreographer objects
-    // because the listeners may contain references to the objects
-    Settings::getInstance()->removeAllListeners();
+    // Unregister only this instance's Settings listener and drain any in-flight
+    // notification before destroying the platform and ChoreographerFilter.
+    Settings::getInstance()->removeListener(mSettingsListenerId);
     setANativeWindow(nullptr);
     // Destroy the platform first so its Choreographer thread stops invoking
     // mChoreographerFilter before the filter is destroyed.
     mPlatform.reset();
     mChoreographerFilter.reset();
 
-    Settings::reset();
+    Settings::getInstance()->onSessionEnded();
 }
 
 nanoseconds SwappyCommon::wakeClient(Clock::time_point wakeDeadline,

@@ -2244,4 +2244,57 @@ TEST_F(SwappyCommonHostTest, NoOpStagedSettingsUpdateDoesNotDeferAutoSwapEvaluat
     EXPECT_EQ(harness.swappy().getSwapDuration(), 2 * k60HzPeriod);
 }
 
+TEST_F(SwappyCommonHostTest, DisplayTimingUpdatesFromAnotherThreadDuringDestructionAreSafe) {
+    std::atomic<bool> stop{false};
+    std::thread displayListener([&stop]() {
+        uint64_t step = 0;
+        do {
+            const auto period = (step % 2 == 0) ? kFastTickPeriod : 2 * kFastTickPeriod;
+            Settings::getInstance()->setDisplayTimings({period, 0ns, 0ns});
+            Settings::getInstance()->setSwapDuration(std::chrono::nanoseconds(period).count());
+            ++step;
+            std::this_thread::yield();
+        } while (!stop.load(std::memory_order_acquire));
+    });
+
+    for (int i = 0; i < 32; ++i) {
+        auto state = std::make_shared<PlatformSharedState>();
+        state->initialSettings = makeSettings(kFastTickPeriod);
+        SwappyCommon swappy(std::make_unique<FakeSwappyPlatform>(state));
+        EXPECT_TRUE(swappy.isValid());
+    }
+
+    stop.store(true, std::memory_order_release);
+    displayListener.join();
+}
+
+TEST_F(SwappyCommonHostTest, DestroyingOneSwappyCommonPreservesCoexistingInstanceSettings) {
+    auto firstState = std::make_shared<PlatformSharedState>();
+    firstState->initialSettings = makeSettings(kFastTickPeriod);
+    auto secondState = std::make_shared<PlatformSharedState>();
+    secondState->initialSettings = makeSettings(kFastTickPeriod);
+
+    auto first = std::make_unique<SwappyCommon>(std::make_unique<FakeSwappyPlatform>(firstState));
+    auto second = std::make_unique<SwappyCommon>(std::make_unique<FakeSwappyPlatform>(secondState));
+    ASSERT_TRUE(first->isValid());
+    ASSERT_TRUE(second->isValid());
+    second->setMaxAutoSwapDuration(0ns);
+
+    const auto updatedSwapDuration = 4 * kFastTickPeriod;
+    Settings::getInstance()->setSwapDuration(std::chrono::nanoseconds(updatedSwapDuration).count());
+    first.reset();
+    EXPECT_EQ(Settings::getInstance()->getSwapDuration(), updatedSwapDuration);
+
+    const auto postDestroySwapDuration = 6 * kFastTickPeriod;
+    Settings::getInstance()->setSwapDuration(
+            std::chrono::nanoseconds(postDestroySwapDuration).count());
+    const auto handlers = readySwapHandlers(200us);
+    second->onPreSwap(handlers);
+    second->onPostSwap(handlers);
+    EXPECT_EQ(second->getSwapDuration(), postDestroySwapDuration);
+
+    second.reset();
+    EXPECT_EQ(Settings::getInstance()->getSwapDuration(), 16'666'667ns);
+}
+
 } // namespace

@@ -423,6 +423,7 @@ private:
     void onSettingsChanged();
 
     Thread mThread;
+    Settings::ListenerId mSettingsListenerId = 0;
     bool mThreadRunning GUARDED_BY(mWaitingMutex);
     std::condition_variable_any mWaitingCondition GUARDED_BY(mWaitingMutex);
     std::chrono::nanoseconds mRefreshPeriod GUARDED_BY(mWaitingMutex);
@@ -430,8 +431,8 @@ private:
 
 NoChoreographerThread::NoChoreographerThread(ChoreographerCallback onChoreographer)
       : ChoreographerThread(onChoreographer) {
+    mSettingsListenerId = Settings::getInstance()->addListener([this]() { onSettingsChanged(); });
     std::lock_guard<std::mutex> lock(mWaitingMutex);
-    Settings::getInstance()->addListener([this]() { onSettingsChanged(); });
     mThreadRunning = true;
     mThread = Thread([this]() { looperThread(); });
     mInitialized = true;
@@ -439,6 +440,7 @@ NoChoreographerThread::NoChoreographerThread(ChoreographerCallback onChoreograph
 
 NoChoreographerThread::~NoChoreographerThread() {
     SWAPPY_LOGI("Destroying NoChoreographerThread");
+    Settings::getInstance()->removeListener(mSettingsListenerId);
     {
         std::lock_guard<std::mutex> lock(mWaitingMutex);
         mThreadRunning = false;
