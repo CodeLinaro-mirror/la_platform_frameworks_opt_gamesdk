@@ -532,9 +532,13 @@ void android_app_set_motion_event_filter(struct android_app* app,
  * Make sure your custom codes do not overlap with this library's ones.
  *
  * Values from 0 to 127 are reserved for this library; values from -128 to -1
- * can be used for custom user's events.
+ * can be used for custom user's events. Avoid -1 if you read commands
+ * directly with android_app_read_cmd(), which returns -1 when no command is
+ * available.
  *
- * The function returns true if the write operation was successful.
+ * The command pipe is non-blocking. The function returns true if the write
+ * operation was successful, or false if the pipe is full (EAGAIN/EWOULDBLOCK)
+ * or an I/O error occurs. Dropped commands are not automatically redelivered.
  */
 bool android_app_write_cmd(struct android_app* android_app, int8_t cmd);
 

@@ -28,6 +28,7 @@
 #ifndef ANDROID_GAME_SDK_GAME_ACTIVITY_EVENTS_INTERNAL_H
 #define ANDROID_GAME_SDK_GAME_ACTIVITY_EVENTS_INTERNAL_H
 
+#include <game-activity/GameActivityEvents.h>
 #include <jni.h>
 
 #ifdef __cplusplus
@@ -55,6 +56,17 @@ void GameActivityEventsInit(JNIEnv* env);
 void GameActivityMotionEvent_fromJava(JNIEnv* env, jobject motionEvent,
                                       GameActivityMotionEvent* out_event, int pointerCount,
                                       int historySize);
+
+/**
+ * \brief Deep-copy a `GameActivityMotionEvent`, including any historical
+ * axis and timestamp buffers.
+ *
+ * `dst` must not own unfreed historical buffers. The caller owns `dst`. This
+ * function keeps all non-historical fields if history copying fails. On invalid
+ * counts, size overflow, allocation failure, or `NULL` source history pointers,
+ * it sets `dst->historySize` to `0` and nulls `dst` historical pointers.
+ */
+void GameActivityMotionEvent_copy(GameActivityMotionEvent* dst, const GameActivityMotionEvent* src);
 
 /**
  * \brief Convert a Java `KeyEvent` to a `GameActivityKeyEvent`.
