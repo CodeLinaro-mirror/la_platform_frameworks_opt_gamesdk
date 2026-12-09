@@ -36,14 +36,19 @@ ChoreographerFilter::ChoreographerFilter(std::chrono::nanoseconds refreshPeriod,
                                          std::chrono::nanoseconds appToSfDelay, Worker doWork,
                                          const Clock& clock)
       : mRefreshPeriod(refreshPeriod), mAppToSfDelay(appToSfDelay), mDoWork(doWork), mClock(clock) {
-    Settings::getInstance()->addListener([this]() { onSettingsChanged(); });
+    mSettingsListenerId = Settings::getInstance()->addListener([this]() { onSettingsChanged(); });
 
     std::lock_guard<std::mutex> lock(mThreadPoolMutex);
-    mUseAffinity = Settings::getInstance()->getUseAffinity();
-    launchThreadsLocked();
+    // A Settings notification after addListener() may already have launched the pool.
+    if (mThreadPool.empty()) {
+        mUseAffinity = Settings::getInstance()->getUseAffinity();
+        launchThreadsLocked();
+    }
 }
 
 ChoreographerFilter::~ChoreographerFilter() {
+    Settings::getInstance()->removeListener(mSettingsListenerId);
+
     std::lock_guard<std::mutex> lock(mThreadPoolMutex);
     terminateThreadsLocked();
 }

@@ -173,6 +173,7 @@ private:
     const Clock& mClock;
 
     mutable std::mutex mMutex;
+    Settings::ListenerId mSettingsListenerId = 0;
 
     SwappyCommonSettings mCommonSettings GUARDED_BY(mMutex){};
 
